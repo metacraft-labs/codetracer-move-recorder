@@ -327,15 +327,19 @@ fn assert_step_indices_monotonic(doc: &serde_json::Value) {
     }
 }
 
-/// Assert `metadata.program` matches the Move recorder's convention of
-/// using the source file's basename without the `.move` extension.
+/// Assert `metadata.program` identifies the recorded `.move` source file
+/// (canonical path ending in `<want>.move` so Ctrl+R re-recording can locate
+/// the source file on disk).
 fn assert_metadata_program_is(doc: &serde_json::Value, want: &str) {
     let prog = doc["metadata"]["program"]
         .as_str()
         .expect("metadata.program str");
-    assert_eq!(
-        prog, want,
-        "metadata.program should be the source file's stem (no extension)",
+    let expected_suffix = format!("{want}.move");
+    assert!(
+        prog == want
+            || prog.ends_with(&format!("/{expected_suffix}"))
+            || prog.ends_with(&format!("\\{expected_suffix}")),
+        "metadata.program should be the canonical .move path ending in `{expected_suffix}`; got `{prog}`",
     );
 }
 

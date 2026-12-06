@@ -202,10 +202,22 @@ fn write_bundle(
     convert: impl FnOnce(&mut dyn TraceWriter) -> Result<()>,
 ) -> Result<()> {
     // -- 1. Create trace writer ------------------------------------------------
-    let program_name = source_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "move_program".to_string());
+    let program_name = if source_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("move"))
+        && source_path.is_file()
+    {
+        source_path
+            .canonicalize()
+            .unwrap_or_else(|_| source_path.to_path_buf())
+            .to_string_lossy()
+            .to_string()
+    } else {
+        source_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "move_program".to_string())
+    };
 
     let mut writer: Box<dyn TraceWriter> = match recording_id {
         None => create_trace_writer(&program_name, &[], TRACE_FORMAT),
@@ -856,77 +868,106 @@ fn convert_events(
                 prev_instruction = Some(instruction.clone());
             }
 
-            TraceEvent::Effect(effect) => match effect {
-                Effect::Write {
-                    location,
-                    root_value_after_write,
-                } => {
-                    let name = location_name(&frame_stack, &debug_info, location);
-                    let val = convert_move_value(
-                        root_value_after_write.inner_value(),
-                        &mut type_ids,
-                        writer,
-                    );
-                    TraceWriter::register_variable_with_full_value(writer, &name, val);
+            TraceEvent::Effect(effect) => {
+                // Filter VM stack temporaries (`stack_top`, `popped`, `%`-prefixed
+                // compiler temps) and redundant `Effect::Read` duplicates when
+                // stepping Move source lines via debug info, while preserving full
+                // stack/read visibility for bytecode disassembly (`.masm`) and
+                // non-debug-info traces.
+                let filter_vm_temps = options.resolve_pc_lines_from_debug_info
+                    && prev_step_file
+                        .as_deref()
+                        .unwrap_or(source_path)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("move"));
+                match effect {
+                    Effect::Write {
+                        location,
+                        root_value_after_write,
+                    } => {
+                        let name = location_name(&frame_stack, &debug_info, location);
+                        if !(filter_vm_temps && name.starts_with('%')) {
+                            let val = convert_move_value(
+                                root_value_after_write.inner_value(),
+                                &mut type_ids,
+                                writer,
+                            );
+                            TraceWriter::register_variable_with_full_value(writer, &name, val);
+                        }
+                    }
+                    Effect::Read {
+                        location,
+                        root_value_read,
+                        ..
+                    } => {
+                        if !filter_vm_temps {
+                            let name = location_name(&frame_stack, &debug_info, location);
+                            let val = convert_move_value(
+                                root_value_read.inner_value(),
+                                &mut type_ids,
+                                writer,
+                            );
+                            TraceWriter::register_variable_with_full_value(writer, &name, val);
+                        }
+                    }
+                    Effect::Push(value) => {
+                        if !filter_vm_temps {
+                            let val =
+                                convert_move_value(value.inner_value(), &mut type_ids, writer);
+                            TraceWriter::register_variable_with_full_value(
+                                writer,
+                                "stack_top",
+                                val,
+                            );
+                        }
+                    }
+                    Effect::Pop(value) => {
+                        let inner = value.inner_value();
+                        if !filter_vm_temps {
+                            let val = convert_move_value(inner, &mut type_ids, writer);
+                            TraceWriter::register_variable_with_full_value(writer, "popped", val);
+                        }
+                        // Cache the popped value verbatim so an immediately-
+                        // following `Effect::ExecutionError("ABORTED")` can
+                        // stitch the abort code into the io_event payload.
+                        last_popped_value = Some(inner.clone());
+                    }
+                    Effect::ExecutionError(error) => {
+                        // Surface execution errors as an Error special event so
+                        // they appear in the CodeTracer event-log pane.  Prior
+                        // behaviour silently dropped the message via eprintln!.
+                        // `metadata` carries a stable tag the frontend can key
+                        // off; `content` is the human-readable message.
+                        //
+                        // The Move VM v3 trace format encodes a Move `abort` as
+                        //   Instruction{ABORT} -> Effect::Pop(<code>) -> Effect::ExecutionError("ABORTED")
+                        // and the `ExecutionError` payload itself carries the
+                        // bare marker `"ABORTED"` with no code.  Recover the
+                        // code from the immediately preceding `Pop` so that
+                        // distinct abort sites surface distinct io_event
+                        // payloads (e.g. `"ABORTED: code 42"` rather than the
+                        // ambiguous `"ABORTED"` shared by every abort).
+                        let content = if error == "ABORTED"
+                            && prev_instruction.as_deref() == Some("ABORT")
+                            && let Some(code) =
+                                last_popped_value.as_ref().and_then(abort_code_from_value)
+                        {
+                            format!("ABORTED: code {code}")
+                        } else {
+                            error.clone()
+                        };
+                        TraceWriter::register_special_event(
+                            writer,
+                            EventLogKind::Error,
+                            "MoveExecutionError",
+                            &content,
+                        );
+                    }
+                    Effect::DataLoad { .. } => {
+                        // Data load effects are informational; nothing to emit.
+                    }
                 }
-                Effect::Read {
-                    location,
-                    root_value_read,
-                    ..
-                } => {
-                    let name = location_name(&frame_stack, &debug_info, location);
-                    let val =
-                        convert_move_value(root_value_read.inner_value(), &mut type_ids, writer);
-                    TraceWriter::register_variable_with_full_value(writer, &name, val);
-                }
-                Effect::Push(value) => {
-                    let val = convert_move_value(value.inner_value(), &mut type_ids, writer);
-                    TraceWriter::register_variable_with_full_value(writer, "stack_top", val);
-                }
-                Effect::Pop(value) => {
-                    let inner = value.inner_value();
-                    let val = convert_move_value(inner, &mut type_ids, writer);
-                    TraceWriter::register_variable_with_full_value(writer, "popped", val);
-                    // Cache the popped value verbatim so an immediately-
-                    // following `Effect::ExecutionError("ABORTED")` can
-                    // stitch the abort code into the io_event payload.
-                    last_popped_value = Some(inner.clone());
-                }
-                Effect::ExecutionError(error) => {
-                    // Surface execution errors as an Error special event so
-                    // they appear in the CodeTracer event-log pane.  Prior
-                    // behaviour silently dropped the message via eprintln!.
-                    // `metadata` carries a stable tag the frontend can key
-                    // off; `content` is the human-readable message.
-                    //
-                    // The Move VM v3 trace format encodes a Move `abort` as
-                    //   Instruction{ABORT} -> Effect::Pop(<code>) -> Effect::ExecutionError("ABORTED")
-                    // and the `ExecutionError` payload itself carries the
-                    // bare marker `"ABORTED"` with no code.  Recover the
-                    // code from the immediately preceding `Pop` so that
-                    // distinct abort sites surface distinct io_event
-                    // payloads (e.g. `"ABORTED: code 42"` rather than the
-                    // ambiguous `"ABORTED"` shared by every abort).
-                    let content = if error == "ABORTED"
-                        && prev_instruction.as_deref() == Some("ABORT")
-                        && let Some(code) =
-                            last_popped_value.as_ref().and_then(abort_code_from_value)
-                    {
-                        format!("ABORTED: code {code}")
-                    } else {
-                        error.clone()
-                    };
-                    TraceWriter::register_special_event(
-                        writer,
-                        EventLogKind::Error,
-                        "MoveExecutionError",
-                        &content,
-                    );
-                }
-                Effect::DataLoad { .. } => {
-                    // Data load effects are informational; nothing to emit.
-                }
-            },
+            }
 
             TraceEvent::External(ext) => {
                 // External effects are recorded outside the Move VM's

@@ -1,5 +1,7 @@
 //! Integration tests for the Move trace converter.
 
+mod common;
+
 use std::path::Path;
 
 use codetracer_trace_types::TraceLowLevelEvent;
@@ -332,8 +334,11 @@ fn test_move_to_ct_value_conversion() {
 
 // ---- Test 5: Verify .ct output file is produced ----
 
+static NIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn test_move_trace_3file_output() {
+    let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let trace_str = create_synthetic_trace();
     let source_map = create_synthetic_source_map();
     let tmp = tempfile::TempDir::new().expect("failed to create temp dir");
@@ -360,5 +365,107 @@ fn test_move_trace_3file_output() {
         &content[..5],
         &[0xC0, 0xDE, 0x72, 0xAC, 0xE2],
         "CTFS magic bytes mismatch"
+    );
+}
+
+// ---- Test 6: Regression — filter VM stack temps & Read in Move debug-info mode ----
+
+#[test]
+fn test_debug_info_mode_filters_vm_temps_and_reads_on_move_source() {
+    let lines = vec![
+        r#"{"version":3}"#,
+        r#"{"OpenFrame":{"frame":{"frame_id":1,"function_name":"calc","module":{"address":"0x0","name":"flow_test"},"type_instantiation":[],"parameters":[],"return_types":[],"locals_types":[{"type_":"u64"},{"type_":"u64"}],"is_native":false},"gas_left":1000000}}"#,
+        r#"{"Instruction":{"type_parameters":[],"pc":0,"gas_left":999990,"instruction":"LdU64(42)"}}"#,
+        r#"{"Effect":{"Push":{"RuntimeValue":{"value":{"type":"U64","value":42}}}}}"#,
+        r#"{"Effect":{"Write":{"location":{"Local":[1,0]},"root_value_after_write":{"RuntimeValue":{"value":{"type":"U64","value":42}}}}}}"#,
+        r#"{"Effect":{"Read":{"location":{"Local":[1,0]},"root_value_read":{"RuntimeValue":{"value":{"type":"U64","value":42}}}}}}"#,
+        r#"{"Instruction":{"type_parameters":[],"pc":1,"gas_left":999980,"instruction":"ABORT"}}"#,
+        r#"{"Effect":{"Pop":{"RuntimeValue":{"value":{"type":"U64","value":7}}}}}"#,
+        r#"{"Effect":{"ExecutionError":"ABORTED"}}"#,
+        r#"{"CloseFrame":{"frame_id":1,"return_":[],"gas_left":999970}}"#,
+    ];
+    let ndjson = lines.join("\n");
+    let source_map = SourceMapResolver::from_entries(vec![
+        ("flow_test".to_string(), 0, "flow_test.move".to_string(), 3),
+        ("flow_test".to_string(), 1, "flow_test.move".to_string(), 4),
+    ]);
+
+    let mut writer = NonStreamingTraceWriter::new("flow_test.move", &[]);
+    let opts = converter::ConverterOptions::default().with_debug_info_source_lines();
+    converter::convert_trace_into_writer_with_options(
+        ndjson.as_bytes(),
+        &source_map,
+        Path::new("flow_test.move"),
+        &mut writer,
+        opts,
+    )
+    .expect("conversion should succeed");
+
+    let varnames: Vec<String> = writer
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            TraceLowLevelEvent::VariableName(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !varnames.iter().any(|n| n == "stack_top" || n == "popped"),
+        "stack_top/popped should be filtered in debug-info Move mode; got {varnames:?}"
+    );
+    assert!(
+        varnames.iter().any(|n| n == "local_0"),
+        "user local writes must still be recorded; got {varnames:?}"
+    );
+    // Abort code must still be stitched from Effect::Pop even when `popped` is filtered.
+    let has_abort_code = writer.events.iter().any(|e| match e {
+        TraceLowLevelEvent::Event(ev) => ev.content.contains("ABORTED: code 7"),
+        _ => false,
+    });
+    assert!(
+        has_abort_code,
+        "abort code recovery from Effect::Pop must remain intact when popped is filtered"
+    );
+}
+
+#[test]
+fn test_write_bundle_records_canonical_move_source_path_as_program() {
+    let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let trace_str = create_synthetic_trace();
+    let source_map = create_synthetic_source_map();
+    let tmp = tempfile::TempDir::new().expect("failed to create temp dir");
+    let move_file = tmp.path().join("demo_sample.move");
+    std::fs::write(&move_file, "module 0x0::flow_test {}\n").expect("write .move");
+    let canonical = move_file.canonicalize().expect("canonicalize");
+    let out_dir = tmp.path().join("ct-out");
+
+    converter::convert_trace(trace_str.as_bytes(), &source_map, &move_file, &out_dir)
+        .expect("convert_trace should succeed");
+
+    let ct_file = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "ct"))
+        .expect(".ct container");
+    let ct_print = common::prerequisites::require_ct_print(
+        "test_write_bundle_records_canonical_move_source_path_as_program",
+    );
+    let output = std::process::Command::new(&ct_print)
+        .args(["--full"])
+        .arg(&ct_file)
+        .output()
+        .expect("run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse ct-print json");
+    assert_eq!(
+        doc["metadata"]["program"].as_str(),
+        Some(canonical.to_string_lossy().as_ref()),
+        "metadata.program should store canonical .move path for Ctrl+R re-recording"
     );
 }
