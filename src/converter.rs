@@ -1714,20 +1714,21 @@ fn synthetic_ref_address(location: &Location) -> u64 {
 /// A 256-bit integer given as decimal text (`-` for a negative `i256`):
 /// an `Int` when it fits in i64, otherwise a `BigInt` carrying its
 /// minimal big-endian magnitude and sign.  Text that is not a decimal
-/// integer is kept as a `String`, so nothing the trace says is lost.
-fn decimal_value_record(text: &str, type_id: TypeId) -> ValueRecord {
-    if let Ok(i) = text.parse::<i64>() {
-        return ValueRecord::Int { i, type_id };
-    }
+/// integer of the type (digits, and a leading `-` only when `signed`) is
+/// kept as a `String`, so nothing the trace says is lost.
+fn decimal_value_record(text: &str, type_id: TypeId, signed: bool) -> ValueRecord {
     let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
+        Some(rest) if signed => (true, rest),
+        _ => (false, text),
     };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return ValueRecord::String {
             text: text.to_string(),
             type_id,
         };
+    }
+    if let Ok(i) = text.parse::<i64>() {
+        return ValueRecord::Int { i, type_id };
     }
     // Big-endian magnitude, built by multiplying by ten and adding each digit.
     let mut magnitude: Vec<u8> = vec![0];
@@ -1824,7 +1825,9 @@ pub fn convert_move_value(
         // The trace carries 256-bit integers as decimal text.  Like a u128,
         // a value that fits in i64 is an `Int` and a wider one a `BigInt`
         // with its exact magnitude.
-        SerializableMoveValue::U256 { value: v } => decimal_value_record(v, type_ids.u256_id),
+        SerializableMoveValue::U256 { value: v } => {
+            decimal_value_record(v, type_ids.u256_id, false)
+        }
         SerializableMoveValue::I8 { value: v } => ValueRecord::Int {
             i: (*v).into(),
             type_id: type_ids.i8_id,
@@ -1854,7 +1857,7 @@ pub fn convert_move_value(
                 type_id: type_ids.i128_id,
             },
         },
-        SerializableMoveValue::I256 { value: v } => decimal_value_record(v, type_ids.i256_id),
+        SerializableMoveValue::I256 { value: v } => decimal_value_record(v, type_ids.i256_id, true),
         SerializableMoveValue::Bool { value: v } => ValueRecord::Bool {
             b: *v,
             type_id: type_ids.bool_id,
@@ -1956,6 +1959,89 @@ pub fn convert_move_value(
                 contents: Box::new(contents),
                 type_id: variant_type_id,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: TypeId = TypeId(7);
+
+    fn big(magnitude: &[u8], negative: bool) -> ValueRecord {
+        ValueRecord::BigInt {
+            b: magnitude.to_vec(),
+            negative,
+            type_id: T,
+        }
+    }
+
+    fn text(t: &str) -> ValueRecord {
+        ValueRecord::String {
+            text: t.to_string(),
+            type_id: T,
+        }
+    }
+
+    #[test]
+    fn decimal_text_within_i64_is_an_int() {
+        assert_eq!(
+            decimal_value_record("0", T, false),
+            ValueRecord::Int { i: 0, type_id: T }
+        );
+        assert_eq!(
+            decimal_value_record("9223372036854775807", T, false),
+            ValueRecord::Int {
+                i: i64::MAX,
+                type_id: T
+            }
+        );
+        assert_eq!(
+            decimal_value_record("-5", T, true),
+            ValueRecord::Int { i: -5, type_id: T }
+        );
+        assert_eq!(
+            decimal_value_record("-0", T, true),
+            ValueRecord::Int { i: 0, type_id: T }
+        );
+    }
+
+    #[test]
+    fn decimal_text_beyond_i64_is_a_bigint_with_its_exact_magnitude() {
+        // i64::MAX + 1 = 2^63.
+        assert_eq!(
+            decimal_value_record("9223372036854775808", T, false),
+            big(&[0x80, 0, 0, 0, 0, 0, 0, 0], false)
+        );
+        // u256::MAX = 2^256 - 1: 32 bytes of 0xff.
+        assert_eq!(
+            decimal_value_record(
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                T,
+                false
+            ),
+            big(&[0xff; 32], false)
+        );
+        // Leading zeros do not widen the magnitude.
+        assert_eq!(
+            decimal_value_record("000018446744073709551616", T, false),
+            big(&[1, 0, 0, 0, 0, 0, 0, 0, 0], false)
+        );
+        assert_eq!(
+            decimal_value_record("-18446744073709551616", T, true),
+            big(&[1, 0, 0, 0, 0, 0, 0, 0, 0], true)
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_a_decimal_of_the_type_stays_text() {
+        for t in ["", "-", "12a", "+5", "0x10"] {
+            assert_eq!(decimal_value_record(t, T, true), text(t), "{t:?}");
+        }
+        // An unsigned value has no sign.
+        for t in ["-5", "-0", "-18446744073709551616"] {
+            assert_eq!(decimal_value_record(t, T, false), text(t), "{t:?}");
         }
     }
 }
