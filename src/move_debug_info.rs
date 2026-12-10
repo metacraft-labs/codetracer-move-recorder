@@ -50,6 +50,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::move_bytecode::{FunctionAttributes, read_module};
+
 /// Per-function debug info extracted from `<Module>.json`.
 #[derive(Debug, Clone)]
 pub struct FunctionDebugInfo {
@@ -145,6 +147,10 @@ pub struct ModuleDebugInfo {
 pub struct DebugInfo {
     modules: HashMap<String, ModuleDebugInfo>,
     by_package: HashMap<(String, String), ModuleDebugInfo>,
+    /// Function attributes read from the compiled modules of a Sui build
+    /// tree (`build/<pkg>/bytecode_modules/**/*.mv`), keyed by
+    /// (normalized address, module, function).
+    function_attributes: HashMap<(String, String, String), FunctionAttributes>,
 }
 
 /// Why a module in a `sui replay` output directory was not loaded.
@@ -243,8 +249,52 @@ impl DebugInfo {
             if info_dir.is_dir() {
                 self.load_from_info_dir(&info_dir);
             }
+            let bytecode_dir = pkg.path().join("bytecode_modules");
+            if bytecode_dir.is_dir() {
+                self.load_function_attributes(&bytecode_dir);
+            }
         }
         Ok(())
+    }
+
+    /// Read the function attributes of every compiled module under
+    /// `bytecode_dir`, the package's own and its dependencies'.  A module
+    /// the reader rejects contributes nothing: its functions then carry
+    /// no attributes, which is what a trace without a build tree gets.
+    fn load_function_attributes(&mut self, bytecode_dir: &Path) {
+        for entry in walkdir::WalkDir::new(bytecode_dir).into_iter().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("mv") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(path) else { continue };
+            let Ok(module) = read_module(&bytes) else {
+                continue;
+            };
+            for (function, attributes) in module.functions {
+                self.function_attributes.insert(
+                    (module.address.clone(), module.name.clone(), function),
+                    attributes,
+                );
+            }
+        }
+    }
+
+    /// What the compiled module says about `address::module::function`,
+    /// when a build tree with the compiled module was found.
+    pub fn function_attributes(
+        &self,
+        address: &str,
+        module: &str,
+        function: &str,
+    ) -> Option<FunctionAttributes> {
+        self.function_attributes
+            .get(&(
+                normalize_address(address),
+                module.to_string(),
+                function.to_string(),
+            ))
+            .copied()
     }
 
     fn load_from_info_dir(&mut self, info_dir: &Path) {

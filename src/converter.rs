@@ -584,23 +584,23 @@ fn convert_events(
                     );
                 }
 
-                // Surface a per-frame visibility tag (Move 2024
-                // `public(package)`, the legacy `public(friend)`, the
-                // Sui one-time `init` entry, etc.) as a structured
-                // `MoveCallVisibility` `TraceLogEvent` immediately
-                // preceding the `call_entry`.  Sui's real v3 trace
-                // format does not emit visibility (sui 1.82.3), so this
-                // fires only for NDJSON that carries a non-empty
-                // `frame.visibility`; no recording in this repository
-                // does.
-                if let Some(visibility) = frame.visibility.as_deref()
-                    && !visibility.is_empty()
-                {
+                // Announce what kind of function the call enters, as one
+                // `MoveCallVisibility` `TraceLogEvent` just before its
+                // `call_entry`: its visibility, then `entry`, `native` and
+                // `init` when they hold (`friend native`, `public entry`,
+                // `private init`).  The visibility and `entry` come from
+                // the compiled module in the package's build tree (Sui
+                // traces give frames neither; Sui compiles
+                // `public(package)` to friend), or from a hand-written
+                // frame's `visibility`; `native` is the frame's own
+                // `is_native`; `init` is Sui's module initializer.  A
+                // plain private function, the default, is not announced.
+                if let Some(attributes) = function_attribute_text(chain, frame, &debug_info) {
                     TraceWriter::register_special_event(
                         writer,
                         EventLogKind::TraceLogEvent,
                         "MoveCallVisibility",
-                        visibility,
+                        &attributes,
                     );
                 }
 
@@ -1616,6 +1616,73 @@ pub fn convert_trace_value(
                 type_id: type_ids.mut_ref_id,
             }
         }
+    }
+}
+
+/// The function attributes `MoveCallVisibility` announces for `frame`,
+/// or `None` for a plain private function or when nothing is known.
+fn function_attribute_text(
+    chain: MoveChain,
+    frame: &crate::move_types::Frame,
+    debug_info: &DebugInfo,
+) -> Option<String> {
+    let compiled = debug_info.function_attributes(
+        &frame.module.address,
+        &frame.module.name,
+        &frame.function_name,
+    );
+    let visibility = match frame.visibility.as_deref() {
+        Some(v) if !v.is_empty() => Some(v.to_string()),
+        _ => compiled.map(|a| a.visibility.label().to_string()),
+    };
+    let is_entry = compiled.is_some_and(|a| a.is_entry);
+    let is_native = frame.is_native;
+    let is_init = chain == MoveChain::Sui && is_module_initializer(frame, compiled);
+    let mut words: Vec<String> = visibility.into_iter().collect();
+    if is_entry {
+        words.push("entry".into());
+    }
+    if is_native {
+        words.push("native".into());
+    }
+    if is_init {
+        words.push("init".into());
+    }
+    let plain_private = words.len() == 1 && frame.visibility.is_none() && words[0] == "private";
+    (!words.is_empty() && !plain_private).then(|| words.join(" "))
+}
+
+/// Sui's module initializer: a private, non-entry function named `init`
+/// whose last parameter is `&mut TxContext` (an optional one-time
+/// witness comes before it).  The VM runs it once, when the module is
+/// published.
+fn is_module_initializer(
+    frame: &crate::move_types::Frame,
+    compiled: Option<crate::move_bytecode::FunctionAttributes>,
+) -> bool {
+    use crate::move_bytecode::Visibility;
+    if frame.function_name != "init"
+        || compiled.is_some_and(|a| a.visibility != Visibility::Private || a.is_entry)
+    {
+        return false;
+    }
+    let Some(TraceValue::MutRef { snapshot, .. }) = frame.parameters.last() else {
+        return false;
+    };
+    let SerializableMoveValue::Struct { value } = snapshot else {
+        return false;
+    };
+    match &value.type_ {
+        serde_json::Value::Object(tag) => {
+            tag.get("module").and_then(|m| m.as_str()) == Some("tx_context")
+                && tag.get("name").and_then(|n| n.as_str()) == Some("TxContext")
+                && tag
+                    .get("address")
+                    .and_then(|a| a.as_str())
+                    .is_some_and(|a| is_address(a, 2))
+        }
+        serde_json::Value::String(text) => text.ends_with("::tx_context::TxContext"),
+        _ => false,
     }
 }
 

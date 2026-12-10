@@ -2585,14 +2585,27 @@ fn test_signer_test_via_ct_print_full() {
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(counts["calls"].as_u64(), Some(3));
-    assert_eq!(counts["io_events"].as_u64(), Some(0));
+    // The NDJSON marks the framework callees `is_native`; each such call
+    // is announced by a `MoveCallVisibility` event reading `native`.
+    assert_eq!(counts["io_events"].as_u64(), Some(1));
+    let io: Vec<&serde_json::Value> = doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .collect();
+    assert!(
+        io.iter()
+            .all(|e| e["metadata"] == "MoveCallVisibility" && e["text"] == "native"),
+        "{io:?}"
+    );
 
-    // 1 step + 3 call_entry + 3 call_exit = 7 events.
+    // 1 step + 3 call_entry + 3 call_exit + 1 io = 8 events.
     let events = doc["events"].as_array().expect("events array");
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 7);
+    assert_eq!(events.len(), 8);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -2765,14 +2778,27 @@ fn test_table_test_via_ct_print_full() {
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(counts["calls"].as_u64(), Some(6));
-    assert_eq!(counts["io_events"].as_u64(), Some(0));
+    // The NDJSON marks the framework callees `is_native`; each such call
+    // is announced by a `MoveCallVisibility` event reading `native`.
+    assert_eq!(counts["io_events"].as_u64(), Some(4));
+    let io: Vec<&serde_json::Value> = doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .collect();
+    assert!(
+        io.iter()
+            .all(|e| e["metadata"] == "MoveCallVisibility" && e["text"] == "native"),
+        "{io:?}"
+    );
 
-    // 1 step + 5 call_entry + 5 call_exit = 11 events.
+    // 1 step + 6 call_entry + 6 call_exit + 4 io = 17 events.
     let events = doc["events"].as_array().expect("events array");
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 13);
+    assert_eq!(events.len(), 17);
     assert_step_indices_monotonic(&doc);
 
     // Entry order: outer test entry first, then each helper.

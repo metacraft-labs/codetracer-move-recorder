@@ -28,11 +28,14 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use codetracer_move_recorder::converter::{self, ConverterOptions};
+use codetracer_move_recorder::move_debug_info::DebugInfo;
 use codetracer_move_recorder::source_map::SourceMapResolver;
+use codetracer_trace_types::TraceLowLevelEvent;
+use codetracer_trace_writer_nim::non_streaming_trace_writer::NonStreamingTraceWriter;
 use common::prerequisites::{require_ct_print, require_sui};
 use serde_json::Value;
 
@@ -47,6 +50,19 @@ fn move_programs() -> PathBuf {
 /// Convert `<package>/traces/<trace>.json.zst` with `<package>/sources/<source>`
 /// as the program, and return `ct-print --full --strip-paths` as JSON.
 fn record(test_name: &str, package: &str, trace: &str, source: &str) -> Value {
+    record_in(
+        test_name,
+        &move_programs().join(package),
+        package,
+        trace,
+        source,
+    )
+}
+
+/// [`record`] with the program read from `pkg_dir`, so the converter finds
+/// the build tree beside it; the trace still comes from the committed
+/// `<package>/traces/`.
+fn record_in(test_name: &str, pkg_dir: &Path, package: &str, trace: &str, source: &str) -> Value {
     let ct_print = require_ct_print(test_name);
     let pkg = move_programs().join(package);
     let zst = std::fs::read(pkg.join("traces").join(format!("{trace}.json.zst")))
@@ -63,7 +79,7 @@ fn record(test_name: &str, package: &str, trace: &str, source: &str) -> Value {
     converter::convert_trace_with_options(
         &ndjson,
         &SourceMapResolver::empty(),
-        &pkg.join("sources").join(source),
+        &pkg_dir.join("sources").join(source),
         &out,
         ConverterOptions::default().with_debug_info_source_lines(),
     )
@@ -85,6 +101,93 @@ fn record(test_name: &str, package: &str, trace: &str, source: &str) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).expect("ct-print --full emits JSON")
+}
+
+/// A copy of the fixture package `package` built with `sui move build
+/// --test`, so its build tree holds the compiled modules (the package's own
+/// and its dependencies') that the repository does not commit.
+fn built_package(test_name: &str, package: &str) -> tempfile::TempDir {
+    require_sui(test_name);
+    let src = move_programs().join(package);
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::copy(src.join("Move.toml"), tmp.path().join("Move.toml")).expect("copy Move.toml");
+    std::fs::create_dir(tmp.path().join("sources")).expect("sources dir");
+    for entry in std::fs::read_dir(src.join("sources")).expect("sources") {
+        let path = entry.expect("entry").path();
+        std::fs::copy(
+            &path,
+            tmp.path().join("sources").join(path.file_name().unwrap()),
+        )
+        .expect("copy source");
+    }
+    let output = Command::new("sui")
+        .args(["move", "build", "--test"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn sui move build");
+    assert!(
+        output.status.success(),
+        "sui move build --test failed for {package}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    tmp
+}
+
+/// For each call of `function` in the conversion of `<package>/traces/<trace>`
+/// (program read from `pkg_dir`), the text of the `MoveCallVisibility` event
+/// announcing it, if any.  Read from the converter's own event stream, in
+/// the order the events were written: ct-print orders io events by step,
+/// which cannot say which of two calls entered at one step an event
+/// precedes.
+fn announcements(
+    pkg_dir: &Path,
+    package: &str,
+    trace: &str,
+    source: &str,
+    function: &str,
+) -> Vec<Option<String>> {
+    let zst = std::fs::read(
+        move_programs()
+            .join(package)
+            .join("traces")
+            .join(format!("{trace}.json.zst")),
+    )
+    .expect("trace");
+    let mut ndjson = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zstd::Decoder::new(zst.as_slice()).expect("zstd decoder"),
+        &mut ndjson,
+    )
+    .expect("zstd decompression");
+    let source_path = pkg_dir.join("sources").join(source);
+    let mut writer = NonStreamingTraceWriter::new(source, &[]);
+    converter::convert_trace_into_writer_with_debug_info(
+        &ndjson,
+        &source_path,
+        DebugInfo::discover(&source_path),
+        &mut writer,
+        ConverterOptions::default().with_debug_info_source_lines(),
+    )
+    .expect("conversion succeeds");
+    let mut names: Vec<String> = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut out = Vec::new();
+    for event in &writer.events {
+        match event {
+            TraceLowLevelEvent::Function(f) => names.push(f.name.clone()),
+            TraceLowLevelEvent::Event(e) if e.metadata == "MoveCallVisibility" => {
+                pending = Some(e.content.clone());
+            }
+            TraceLowLevelEvent::Call(c) => {
+                let announced = pending.take();
+                if names[c.function_id.0] == function {
+                    out.push(announced);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn events<'a>(doc: &'a Value, kind: &str) -> Vec<&'a Value> {
@@ -505,13 +608,26 @@ fn test_generic_constraints_test_via_ct_print_full() {
 /// `mint(ctx: &mut TxContext)` reads the sender and mints a fresh `UID`.
 #[test]
 fn test_tx_context_test_via_ct_print_full() {
-    let doc = record(
-        "test_tx_context_test_via_ct_print_full",
+    const NAME: &str = "test_tx_context_test_via_ct_print_full";
+    let built = built_package(NAME, "flow_test");
+    let doc = record_in(
+        NAME,
+        built.path(),
         "flow_test",
         "flow_test__tx_context_test__test_tx_context",
         "tx_context_test.move",
     );
     assert_balanced(&doc);
+    assert_eq!(
+        announcements(
+            built.path(),
+            "flow_test",
+            "flow_test__tx_context_test__test_tx_context",
+            "tx_context_test.move",
+            "mint"
+        ),
+        [Some("public entry".to_string())]
+    );
     let mint = calls_of(&doc, "mint");
     assert_eq!(mint.len(), 1);
     let ctx = arg(mint[0], "ctx");
@@ -638,13 +754,38 @@ fn test_dynamic_field_test_via_ct_print_full() {
 /// transferred to the sender.
 #[test]
 fn test_module_init_test_via_ct_print_full() {
-    let doc = record(
-        "test_module_init_test_via_ct_print_full",
+    const NAME: &str = "test_module_init_test_via_ct_print_full";
+    let built = built_package(NAME, "flow_test");
+    let doc = record_in(
+        NAME,
+        built.path(),
         "flow_test",
         "flow_test__module_init_test__test_module_init",
         "module_init_test.move",
     );
     assert_balanced(&doc);
+    // `init` is announced as Sui's module initializer; the test that calls
+    // it is a plain private function and is not announced.
+    assert_eq!(
+        announcements(
+            built.path(),
+            "flow_test",
+            "flow_test__module_init_test__test_module_init",
+            "module_init_test.move",
+            "init"
+        ),
+        [Some("private init".to_string())]
+    );
+    assert_eq!(
+        announcements(
+            built.path(),
+            "flow_test",
+            "flow_test__module_init_test__test_module_init",
+            "module_init_test.move",
+            "test_module_init"
+        ),
+        [None]
+    );
     assert!(function_table(&doc).contains(&"init"));
     let init = calls_of(&doc, "init");
     assert_eq!(init.len(), 1);
@@ -971,6 +1112,40 @@ fn test_hash_builtins_test_via_ct_print_full() {
     assert_eq!(sui_calls[0]["parent_call_key"], test_fn["call_key"]);
     let parents: Vec<&Value> = std_calls.iter().map(|c| &c["parent_call_key"]).collect();
     assert_eq!(parents, [&test_fn["call_key"], &sui_calls[0]["call_key"]]);
+    // `std::bcs::to_bytes` and the hashes are natives; Sui's
+    // `bcs::to_bytes` is Move code.
+    assert_eq!(
+        announcements(
+            &move_programs().join("flow_test"),
+            "flow_test",
+            "flow_test__hash_builtins_test__test_hash_builtins",
+            "hash_builtins_test.move",
+            "bcs::to_bytes"
+        ),
+        [Some("native".to_string()), Some("native".to_string())]
+    );
+    assert_eq!(
+        announcements(
+            &move_programs().join("flow_test"),
+            "flow_test",
+            "flow_test__hash_builtins_test__test_hash_builtins",
+            "hash_builtins_test.move",
+            "0x2::bcs::to_bytes"
+        ),
+        [None]
+    );
+    for native in ["hash::sha2_256", "hash::sha3_256"] {
+        assert_eq!(
+            announcements(
+                &move_programs().join("flow_test"),
+                "flow_test",
+                "flow_test__hash_builtins_test__test_hash_builtins",
+                "hash_builtins_test.move",
+                native
+            ),
+            [Some("native".to_string())]
+        );
+    }
     let framed = calls_of(&doc, "0x2::bcs::to_bytes")[0];
     let to_bytes = calls_of(&doc, "bcs::to_bytes")[0];
     assert_eq!(return_of(&doc, framed), return_of(&doc, to_bytes));
@@ -1009,6 +1184,28 @@ fn test_native_fun_test_via_ct_print_full() {
         "native_fun_test.move",
     );
     assert_balanced(&doc);
+    // The frame says the callee is native; the call is announced so.
+    // (No build tree here, so no visibility.)
+    assert_eq!(
+        announcements(
+            &move_programs().join(PKG),
+            PKG,
+            "flow_test__native_fun_test__test_native_fun",
+            "native_fun_test.move",
+            "hash::sha2_256"
+        ),
+        [Some("native".to_string())]
+    );
+    assert_eq!(
+        announcements(
+            &move_programs().join(PKG),
+            PKG,
+            "flow_test__native_fun_test__test_native_fun",
+            "native_fun_test.move",
+            "test_native_fun"
+        ),
+        [None]
+    );
     assert_eq!(
         function_table(&doc),
         ["<toplevel>", "test_native_fun", "hash::sha2_256"]
@@ -1053,9 +1250,18 @@ fn test_event_emit_test_via_ct_print_full() {
     assert_address(&fields(ev)[0], "0");
     assert_int(&fields(ev)[1], 1000);
 
-    let io = events(&doc, "io");
-    assert_eq!(io.len(), 1, "{io:?}");
-    assert_eq!(doc["counts"]["io_events"].as_u64(), Some(1));
+    // Besides the event, the only io events are the `native` announcements
+    // of the natives the test calls (`event::emit` among them).
+    let all_io = events(&doc, "io");
+    let (io, others): (Vec<&Value>, Vec<&Value>) =
+        all_io.iter().partition(|e| e["metadata"] == "MoveEvent");
+    assert!(
+        others
+            .iter()
+            .all(|e| e["metadata"] == "MoveCallVisibility" && e["text"] == "native"),
+        "{others:?}"
+    );
+    assert_eq!(io.len(), 1, "{all_io:?}");
     assert_eq!(io[0]["io_kind"], "TraceLogEvent");
     assert_eq!(io[0]["metadata"], "MoveEvent");
     let payload: Value =
@@ -1081,13 +1287,47 @@ fn test_event_emit_test_via_ct_print_full() {
 #[test]
 fn test_friend_visibility_test_via_ct_print_full() {
     const PKG: &str = "friend_visibility";
-    let doc = record(
-        "test_friend_visibility_test_via_ct_print_full",
+    const NAME: &str = "test_friend_visibility_test_via_ct_print_full";
+    let built = built_package(NAME, PKG);
+    let doc = record_in(
+        NAME,
+        built.path(),
         PKG,
         "flow_test__auth__test_friend_visibility",
         "friend_visibility_test.move",
     );
     assert_balanced(&doc);
+    // The visibility each call's compiled function has.
+    assert_eq!(
+        announcements(
+            built.path(),
+            PKG,
+            "flow_test__auth__test_friend_visibility",
+            "friend_visibility_test.move",
+            "query"
+        ),
+        [Some("public".to_string())]
+    );
+    assert_eq!(
+        announcements(
+            built.path(),
+            PKG,
+            "flow_test__auth__test_friend_visibility",
+            "friend_visibility_test.move",
+            "secrets::reveal"
+        ),
+        [Some("friend".to_string())]
+    );
+    assert_eq!(
+        announcements(
+            built.path(),
+            PKG,
+            "flow_test__auth__test_friend_visibility",
+            "friend_visibility_test.move",
+            "test_friend_visibility"
+        ),
+        [None]
+    );
     assert_eq!(
         call_tree(&doc),
         [
@@ -1119,13 +1359,37 @@ fn test_friend_visibility_test_via_ct_print_full() {
 #[test]
 fn test_public_package_test_via_ct_print_full() {
     const PKG: &str = "flow_test";
-    let doc = record(
-        "test_public_package_test_via_ct_print_full",
+    const NAME: &str = "test_public_package_test_via_ct_print_full";
+    let built = built_package(NAME, PKG);
+    let doc = record_in(
+        NAME,
+        built.path(),
         PKG,
         "flow_test__pkg_app__test_public_package",
         "public_package_test.move",
     );
     assert_balanced(&doc);
+    // Sui compiles `public(package)` to friend visibility.
+    assert_eq!(
+        announcements(
+            built.path(),
+            PKG,
+            "flow_test__pkg_app__test_public_package",
+            "public_package_test.move",
+            "pkg_lib::helper"
+        ),
+        [Some("friend".to_string())]
+    );
+    assert_eq!(
+        announcements(
+            built.path(),
+            PKG,
+            "flow_test__pkg_app__test_public_package",
+            "public_package_test.move",
+            "call_helper"
+        ),
+        [Some("public".to_string())]
+    );
     assert_eq!(
         call_tree(&doc),
         [
