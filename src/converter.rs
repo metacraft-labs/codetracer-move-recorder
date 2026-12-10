@@ -1682,6 +1682,49 @@ fn synthetic_ref_address(location: &Location) -> u64 {
     }
 }
 
+/// A 256-bit integer given as decimal text (`-` for a negative `i256`):
+/// an `Int` when it fits in i64, otherwise a `BigInt` carrying its
+/// minimal big-endian magnitude and sign.  Text that is not a decimal
+/// integer is kept as a `String`, so nothing the trace says is lost.
+fn decimal_value_record(text: &str, type_id: TypeId) -> ValueRecord {
+    if let Ok(i) = text.parse::<i64>() {
+        return ValueRecord::Int { i, type_id };
+    }
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return ValueRecord::String {
+            text: text.to_string(),
+            type_id,
+        };
+    }
+    // Big-endian magnitude, built by multiplying by ten and adding each digit.
+    let mut magnitude: Vec<u8> = vec![0];
+    for digit in digits.bytes().map(|b| b - b'0') {
+        let mut carry = digit as u32;
+        for byte in magnitude.iter_mut().rev() {
+            let x = *byte as u32 * 10 + carry;
+            *byte = (x & 0xff) as u8;
+            carry = x >> 8;
+        }
+        while carry > 0 {
+            magnitude.insert(0, (carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let first_nonzero = magnitude
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(magnitude.len() - 1);
+    ValueRecord::BigInt {
+        b: magnitude[first_nonzero..].to_vec(),
+        negative,
+        type_id,
+    }
+}
+
 /// Convert a single `SerializableMoveValue` into a CodeTracer `ValueRecord`.
 ///
 /// Compound Move values (`Struct`, `Vector`) emit typed
@@ -1749,10 +1792,10 @@ pub fn convert_move_value(
                 }
             }
         }
-        SerializableMoveValue::U256 { value: v } => ValueRecord::String {
-            text: v.clone(),
-            type_id: type_ids.u256_id,
-        },
+        // The trace carries 256-bit integers as decimal text.  Like a u128,
+        // a value that fits in i64 is an `Int` and a wider one a `BigInt`
+        // with its exact magnitude.
+        SerializableMoveValue::U256 { value: v } => decimal_value_record(v, type_ids.u256_id),
         SerializableMoveValue::I8 { value: v } => ValueRecord::Int {
             i: (*v).into(),
             type_id: type_ids.i8_id,
@@ -1782,11 +1825,7 @@ pub fn convert_move_value(
                 type_id: type_ids.i128_id,
             },
         },
-        // Decimal text, as `U256` is.
-        SerializableMoveValue::I256 { value: v } => ValueRecord::String {
-            text: v.clone(),
-            type_id: type_ids.i256_id,
-        },
+        SerializableMoveValue::I256 { value: v } => decimal_value_record(v, type_ids.i256_id),
         SerializableMoveValue::Bool { value: v } => ValueRecord::Bool {
             b: *v,
             type_id: type_ids.bool_id,

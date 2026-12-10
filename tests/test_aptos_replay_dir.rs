@@ -515,15 +515,18 @@ fn signed_integers_round_trip_with_their_types() {
         }
         other => panic!("expected a BigInt, got {other:?}"),
     }
+    // So does an i256, which the trace gives as decimal text:
+    // -57896044618658097711785492504343953926634992332820282019728792003956564819968
+    // is -(2^255).
     match &values["local_6"] {
-        (ty, ValueRecord::String { text, .. }) => {
+        (ty, ValueRecord::BigInt { b, negative, .. }) => {
             assert_eq!(ty, "i256");
-            assert_eq!(
-                text,
-                "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
-            );
+            assert!(*negative);
+            let mut magnitude = vec![0x80];
+            magnitude.extend([0; 31]);
+            assert_eq!(b, &magnitude);
         }
-        other => panic!("expected decimal text, got {other:?}"),
+        other => panic!("expected a BigInt, got {other:?}"),
     }
     // CONTROL: every signed width was written, and none was read as
     // unsigned (an unsigned reading could not hold a negative value).
