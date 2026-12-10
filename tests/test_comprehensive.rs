@@ -1151,7 +1151,12 @@ fn test_scenario_token_transfer() {
         call_fn_names[1], "transfer",
         "second call is coin::transfer"
     );
-    assert_eq!(call_fn_names[2], "split", "third call is balance::split");
+    // A function of a module other than the outer one is named
+    // `module::name`.
+    assert_eq!(
+        call_fn_names[2], "balance::split",
+        "third call is balance::split"
+    );
 
     // Verify variable tracking: the converter should record Write effects as
     // variables. Check that local_0 (the coin struct) was recorded.

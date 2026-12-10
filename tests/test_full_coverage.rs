@@ -2369,7 +2369,6 @@ fn test_boolean_and_integers_u128_overflow_uses_bigint() {
 // over real recordings are in `tests/test_construct_coverage.rs`.
 // ===========================================================================
 
-
 /// Converts the hand-written NDJSON `flow_test__flow_test__test_resources` (not a
 /// recording; see the section note above).
 ///
@@ -2574,7 +2573,11 @@ fn test_signer_test_via_ct_print_full() {
     // `<toplevel>` heads the table: it is the call tree's root, which
     // `start` registers before any function the recorder declares
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(functions, vec!["<toplevel>", "authorize", "address_of"]);
+    // `address_of` is another module's function: `signer::address_of`.
+    assert_eq!(
+        functions,
+        vec!["<toplevel>", "authorize", "signer::address_of"]
+    );
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(1));
@@ -2600,7 +2603,7 @@ fn test_signer_test_via_ct_print_full() {
         vec![
             "<toplevel>".to_string(),
             "authorize".to_string(),
-            "address_of".to_string()
+            "signer::address_of".to_string()
         ],
     );
 
@@ -2670,7 +2673,7 @@ fn test_signer_test_via_ct_print_full() {
     assert_eq!(exits.len(), 3);
 
     // address_of returns the admin address as a typed String.
-    assert_eq!(exits[0].0, "address_of");
+    assert_eq!(exits[0].0, "signer::address_of");
     assert_eq!(exits[0].1["kind"].as_str(), Some("String"));
     assert_eq!(exits[0].1["text"].as_str(), Some("0xA11CE"));
 
@@ -2749,10 +2752,10 @@ fn test_table_test_via_ct_print_full() {
         vec![
             "<toplevel>",
             "test_table",
-            "new",
-            "add",
-            "borrow",
-            "contains"
+            "table::new",
+            "table::add",
+            "table::borrow",
+            "table::contains"
         ],
     );
 
@@ -2781,10 +2784,10 @@ fn test_table_test_via_ct_print_full() {
         vec![
             "<toplevel>".to_string(),
             "test_table".to_string(),
-            "new".to_string(),
-            "add".to_string(),
-            "borrow".to_string(),
-            "contains".to_string(),
+            "table::new".to_string(),
+            "table::add".to_string(),
+            "table::borrow".to_string(),
+            "table::contains".to_string(),
         ],
     );
 
@@ -2874,7 +2877,7 @@ fn test_table_test_via_ct_print_full() {
     assert_eq!(exits.len(), 6);
 
     // table::new returns the freshly-minted Table<address,u64> struct.
-    assert_eq!(exits[3].0, "new");
+    assert_eq!(exits[3].0, "table::new");
     let new_rv = &exits[3].1;
     assert_eq!(new_rv["kind"].as_str(), Some("Struct"));
     assert_eq!(
@@ -2890,11 +2893,11 @@ fn test_table_test_via_ct_print_full() {
     assert_eq!(new_fields[0]["text"].as_str(), Some("0xCAFE"));
 
     // table::add returns Void.
-    assert_eq!(exits[2].0, "add");
+    assert_eq!(exits[2].0, "table::add");
     assert_eq!(exits[2].1["kind"].as_str(), Some("Void"));
 
     // table::borrow returns &u64 (Reference whose pointee is Int 100).
-    assert_eq!(exits[1].0, "borrow");
+    assert_eq!(exits[1].0, "table::borrow");
     let borrow_rv = &exits[1].1;
     assert_eq!(borrow_rv["kind"].as_str(), Some("Reference"));
     assert_eq!(borrow_rv["mutable"].as_bool(), Some(false));
@@ -2902,7 +2905,7 @@ fn test_table_test_via_ct_print_full() {
     assert_eq!(borrow_rv["dereferenced"]["i"].as_i64(), Some(100));
 
     // table::contains returns the membership verdict as a typed Bool.
-    assert_eq!(exits[0].0, "contains");
+    assert_eq!(exits[0].0, "table::contains");
     assert_eq!(exits[0].1["kind"].as_str(), Some("Bool"));
     assert_eq!(exits[0].1["b"].as_bool(), Some(true));
     assert_eq!(exits[0].1["text"].as_str(), Some("true"));
@@ -2930,4 +2933,3 @@ fn test_table_test_via_ct_print_full() {
     let bools = unique_bool_pairs(&doc);
     assert_eq!(bools, vec![("local_3".to_string(), true)]);
 }
-

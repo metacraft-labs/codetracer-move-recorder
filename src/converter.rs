@@ -508,15 +508,10 @@ fn convert_events(
     // resolve lines, using the debug info of the *enclosing* frame.  Push
     // on `OpenFrame`, pop on `CloseFrame`.
     let mut frame_stack: Vec<FrameKey> = Vec::new();
-    // The module of the outer (toplevel) frame.  When a callee runs in
-    // a *different* user-code module (`address == 0x0`) than this
-    // outer module, the recorder qualifies the function-table entry
-    // as `module::name` so cross-module calls across a `friend`
-    // boundary surface with their owning module preserved.  Stdlib
-    // calls (`0x1::*`, `0x2::*`, ...) keep their bare name to stay
-    // compatible with the pre-existing function-table conventions
-    // exercised by the M5–M8 fixtures.  See
-    // `tests/test_full_coverage.rs::test_friend_visibility_test_via_ct_print_full`.
+    // The module of the outer (toplevel) frame.  A callee in any other
+    // module (user code across a `friend` boundary, or the framework) is
+    // named `module::name` in the function table; see
+    // `qualified_function_name`.
     let mut outer_module: Option<String> = None;
     // Track the most recently observed Move VM `Instruction` mnemonic and the
     // value of the most recent `Effect::Pop`.  These two pieces of state are
@@ -1259,27 +1254,22 @@ fn u128_be_bytes_trimmed(v: u128) -> Vec<u8> {
 }
 
 /// Compute the display name to register in the function table for a
-/// frame.  Cross-module calls *within user code* (i.e. callee module
-/// at address `0x0` whose name differs from the outer/toplevel
-/// frame's module) qualify as `module::function_name` so a
-/// `public(friend)` callee surfaces with its owning module preserved
-/// across the boundary.  All other frames (toplevel, same-module
-/// helpers, stdlib `0x1`/`0x2`/... natives) keep their bare
-/// `function_name` to remain compatible with the M5–M8 fixtures'
-/// function-table assertions.  See
-/// `tests/test_full_coverage.rs::test_friend_visibility_test_via_ct_print_full`.
+/// frame of a Sui trace.  A function of the outer (toplevel) frame's own
+/// module keeps its bare name; any other function is named
+/// `module::function_name`, whether it is user code across a `friend` /
+/// `public(package)` boundary or a framework function.  Framework modules
+/// share short names (`object::new` and `tx_context::new`,
+/// `dynamic_field::borrow` and `option::borrow`), and the function table
+/// is keyed by name, so a bare name would merge distinct functions into
+/// one entry.
 fn qualified_function_name(
     outer_module: Option<&str>,
     module: &crate::move_types::ModuleId,
     function_name: &str,
 ) -> String {
-    let user_code_address = matches!(
-        module.address.as_str(),
-        "0x0" | "0x00" | "0000000000000000000000000000000000000000000000000000000000000000",
-    );
-    let cross_user_module = user_code_address
-        && outer_module.is_some_and(|outer| outer != module.name && !module.name.is_empty());
-    if cross_user_module {
+    let other_module =
+        outer_module.is_some_and(|outer| outer != module.name && !module.name.is_empty());
+    if other_module {
         format!("{}::{}", module.name, function_name)
     } else {
         function_name.to_string()

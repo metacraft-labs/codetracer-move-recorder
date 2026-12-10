@@ -390,16 +390,20 @@ fn the_payload_frame_is_named_and_announced_as_the_payload() {
     // Functions that share a short name stay apart.
     assert!(names.contains("0x1::account::exists_at"), "{names:?}");
     assert!(names.contains("0x1::object::exists_at"), "{names:?}");
-    // CONTROL: read as Sui, the outer module is the prologue's and every
-    // framework frame keeps its bare name, so the payload is just
-    // `transfer` and no phase is announced.
+    // CONTROL: read as Sui, the outer module is the prologue's and a
+    // frame of another module is named `module::name` without its
+    // address, so the payload is `aptos_account::transfer` and no phase
+    // is announced.
     let as_sui = in_memory(
         &trace(),
         debug_info(),
         ConverterOptions::default().with_chain(MoveChain::Sui),
     );
     let sui_names = function_names(&as_sui);
-    assert!(sui_names.contains("transfer"));
+    assert!(
+        sui_names.contains("aptos_account::transfer"),
+        "{sui_names:?}"
+    );
     assert!(!sui_names.contains("0x1::aptos_account::transfer"));
     assert!(events_tagged(&as_sui, "MoveTransactionPhase").is_empty());
 }
