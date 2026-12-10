@@ -513,12 +513,13 @@ fn convert_events(
     // boundary, or the framework) is named `module::name` in the function
     // table; see `qualified_function_name`.
     let mut outer_module: Option<(String, String)> = None;
-    // Which function owns each Sui function-table name, as (normalized
-    // address, module, function).  Two modules of the same name at
-    // different addresses (`std::bcs` and `sui::bcs`) give the same
-    // `module::name`; the function that meets a name already owned by
-    // another is named by its full id (`0x2::bcs::to_bytes`) instead.
-    let mut name_owners: HashMap<String, (String, String, String)> = HashMap::new();
+    // Sui function-table names that more than one function would get:
+    // two modules of the same name at different addresses (`std::bcs` and
+    // `sui::bcs`) give the same `module::name`.  Every function behind
+    // such a name is named by its full id instead (`0x1::bcs::to_bytes`,
+    // `0x2::bcs::to_bytes`), so the names do not depend on which the trace
+    // enters first.
+    let colliding_names = colliding_sui_names(&events);
     // Track the most recently observed Move VM `Instruction` mnemonic and the
     // value of the most recent `Effect::Pop`.  These two pieces of state are
     // needed solely to recover the abort code on `Effect::ExecutionError`:
@@ -680,20 +681,10 @@ fn convert_events(
                             &frame.module,
                             &frame.function_name,
                         );
-                        let owner = (
-                            normalize_address(&frame.module.address),
-                            frame.module.name.clone(),
-                            frame.function_name.clone(),
-                        );
-                        match name_owners.get(&name) {
-                            Some(existing) if *existing != owner => {
-                                aptos_function_id(&frame.module, &frame.function_name)
-                            }
-                            Some(_) => name,
-                            None => {
-                                name_owners.insert(name.clone(), owner);
-                                name
-                            }
+                        if colliding_names.contains(&name) {
+                            aptos_function_id(&frame.module, &frame.function_name)
+                        } else {
+                            name
                         }
                     }
                 };
@@ -1319,6 +1310,41 @@ fn qualified_function_name(
     } else {
         function_name.to_string()
     }
+}
+
+/// The `module::name` function-table names that more than one function of
+/// the trace would get under [`qualified_function_name`].
+fn colliding_sui_names(events: &[TraceEvent]) -> std::collections::HashSet<String> {
+    let mut outer: Option<(String, String)> = None;
+    let mut owners: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut colliding = std::collections::HashSet::new();
+    for event in events {
+        let TraceEvent::OpenFrame { frame, .. } = event else {
+            continue;
+        };
+        let address = normalize_address(&frame.module.address);
+        let outer = outer.get_or_insert_with(|| (address.clone(), frame.module.name.clone()));
+        let name = qualified_function_name(
+            Some((outer.0.as_str(), outer.1.as_str())),
+            &frame.module,
+            &frame.function_name,
+        );
+        let owner = (
+            address,
+            frame.module.name.clone(),
+            frame.function_name.clone(),
+        );
+        match owners.get(&name) {
+            Some(existing) if *existing != owner => {
+                colliding.insert(name);
+            }
+            Some(_) => {}
+            None => {
+                owners.insert(name, owner);
+            }
+        }
+    }
+    colliding
 }
 
 /// True when `address` is the account address `n`, in any of the forms
