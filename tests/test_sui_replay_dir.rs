@@ -308,13 +308,14 @@ fn each_step_lands_in_the_disassembly_of_the_package_that_ran() {
     let out = converted_bundle(info, &trace());
 
     // The entry step is A's pc 0 (seeded by `start`); then A's pc 1, and
-    // B's pc 0 and 1, each on its own module's disassembly.
+    // B's pc 0 and 1, each on its own module's disassembly — the entry
+    // step too, not the primary path.
     let a = relative_mvb(PKG_A);
     let b = relative_mvb(PKG_B);
     assert_eq!(
         out.steps,
         vec![
-            (PathBuf::from("primary.mvb"), line_of(MVB_A, "LdU64")),
+            (a.clone(), line_of(MVB_A, "LdU64")),
             (a.clone(), line_of(MVB_A, "StLoc")),
             (b.clone(), line_of(MVB_B, "LdU64")),
             (b.clone(), line_of(MVB_B, "StLoc")),
@@ -524,7 +525,7 @@ fn positions_reports_every_step_and_call_without_decoding_values() {
     assert_eq!(
         steps,
         vec![
-            (PathBuf::from("primary.mvb"), line_of(MVB_A, "LdU64")),
+            (relative_mvb(PKG_A), line_of(MVB_A, "LdU64")),
             (relative_mvb(PKG_A), line_of(MVB_A, "StLoc")),
             (relative_mvb(PKG_B), line_of(MVB_B, "LdU64")),
             (relative_mvb(PKG_B), line_of(MVB_B, "StLoc")),
