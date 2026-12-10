@@ -711,29 +711,11 @@ fn parse_module_debug_json(path: &Path) -> Option<(String, ModuleDebugInfo)> {
     let from_file_path = raw.from_file_path.clone().unwrap_or_default();
 
     // `from_file_path` records the *absolute* source path as it was on the
-    // machine that compiled the package.  Prefer it, but it is not
-    // portable: a debug-info JSON committed as a test fixture (or a
-    // `build/` tree copied between machines / OSes) carries a path that
-    // does not exist on the current host.  Fall back to the canonical Sui
-    // package layout, where this JSON lives at
-    //   <package_root>/build/<PackageName>/debug_info/<Module>.json
-    // and the source at
-    //   <package_root>/sources/<Module>.move
-    // so the function/parameter-name extraction still works regardless of
-    // where (or on which OS) the package was originally built.
-    let source_text = fs::read_to_string(&from_file_path).ok().or_else(|| {
-        let package_root = path // <Module>.json
-            .parent() // debug_info/
-            .and_then(Path::parent) // <PackageName>/
-            .and_then(Path::parent) // build/
-            .and_then(Path::parent)?; // <package_root>
-        let candidate = package_root
-            .join("sources")
-            .join(format!("{module_short_name}.move"));
-        fs::read_to_string(candidate).ok()
-    })?;
-
+    // machine that compiled the package, or, in a committed fixture, a
+    // package-relative one.  See `resolve_source_path` for the order the
+    // candidates are tried in.
     let source_path = resolve_source_path(path, &from_file_path, &module_short_name);
+    let source_text = fs::read_to_string(source_path.as_ref()?).ok()?;
     build_module(raw, &source_text, source_path)
 }
 
@@ -827,28 +809,45 @@ fn build_module(
 }
 
 /// Resolve the on-disk `.move` source path the debug-info JSON refers
-/// to.  Prefers the compiler-recorded absolute path when it still exists
-/// on the host; otherwise falls back to the canonical package layout
-/// (`<package_root>/sources/<Module>.move`).  Returns `None` when
-/// neither candidate is readable — the converter then skips column
-/// resolution for that module and emits steps with `column=None`.
+/// to, where the JSON lives at
+/// `<package_root>/build/<PackageName>/debug_info/<Module>.json`:
+///
+/// 1. a relative `from_file_path`, joined to `<package_root>` (the form a
+///    committed, path-normalized fixture records);
+/// 2. an absolute `from_file_path` that exists on this host;
+/// 3. the canonical layout `<package_root>/sources/<Module>.move`, for a
+///    `build/` tree copied from another machine.
+///
+/// Returns `None` when no candidate is a file; the module's debug info is
+/// then not loaded.
 fn resolve_source_path(
     debug_json: &Path,
     from_file_path: &Path,
     module_short_name: &str,
 ) -> Option<PathBuf> {
-    if from_file_path.exists() {
-        return Some(from_file_path.to_path_buf());
-    }
     let package_root = debug_json
         .parent() // debug_info/
         .and_then(Path::parent) // <PackageName>/
         .and_then(Path::parent) // build/
-        .and_then(Path::parent)?; // <package_root>
-    let candidate = package_root
+        .and_then(Path::parent); // <package_root>
+    // A relative path (a fixture's minimized debug info records
+    // `sources/<file>.move`) is relative to the package, not to the
+    // process's working directory. It names the file even when the module
+    // is not named after it, as when one file declares several modules.
+    if from_file_path.is_relative()
+        && !from_file_path.as_os_str().is_empty()
+        && let Some(candidate) = package_root.map(|root| root.join(from_file_path))
+        && candidate.is_file()
+    {
+        return Some(candidate);
+    }
+    if from_file_path.is_absolute() && from_file_path.is_file() {
+        return Some(from_file_path.to_path_buf());
+    }
+    let candidate = package_root?
         .join("sources")
         .join(format!("{module_short_name}.move"));
-    candidate.exists().then_some(candidate)
+    candidate.is_file().then_some(candidate)
 }
 
 /// Compute the per-line UTF-8 byte-length table required by the
@@ -1282,5 +1281,27 @@ mod tests {
     fn strip_scope_suffix_passes_through_clean_names() {
         // No `#` anywhere → passes through unchanged.
         assert_eq!(strip_scope_suffix("plain_name"), "plain_name");
+    }
+
+    /// A module whose name differs from its file (`secrets` and `auth` are
+    /// both declared in `friend_visibility_test.move`) is found through the
+    /// package-relative `from_file_path` its fixture debug info records.
+    #[test]
+    fn discover_resolves_relative_source_path_against_package_root() {
+        let pkg =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("test-programs/move/friend_visibility");
+        let source = pkg.join("sources/friend_visibility_test.move");
+        let info = DebugInfo::discover(&source);
+        for module in ["secrets", "auth"] {
+            assert_eq!(
+                info.module_source_path("", module),
+                Some(source.as_path()),
+                "module {module}"
+            );
+            assert!(
+                info.module("", module)
+                    .is_some_and(|m| !m.functions.is_empty())
+            );
+        }
     }
 }
