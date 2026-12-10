@@ -1,0 +1,376 @@
+//! The debug-info loader as the converter consumes it: a local package's
+//! `build/<Package>/debug_info/<Module>.json` sidecars, Aptos `.masm`
+//! disassembly, and the address / line-table helpers they share.
+//!
+//! The package here is written by the test: two modules, `shop` and
+//! `pricing`, with debug info whose byte ranges are computed from the
+//! source text, so every expected line and column is read off the text
+//! rather than taken from the loader under test.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use codetracer_trace_types::TraceLowLevelEvent;
+use codetracer_trace_writer_nim::NimTraceReaderHandle;
+use codetracer_trace_writer_nim::non_streaming_trace_writer::NonStreamingTraceWriter;
+
+use codetracer_move_recorder::converter::{self, ConverterOptions};
+use codetracer_move_recorder::move_debug_info::{
+    DebugInfo, compute_line_lengths, normalize_address, parse_aptos_disassembly,
+};
+use codetracer_move_recorder::source_map::SourceMapResolver;
+
+/// The Nim runtime behind the bundle writer and reader is process-global;
+/// tests that touch it run one at a time.
+static NIM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+const SHOP: &str = "\
+module 0x0::shop {
+    use 0x0::pricing;
+
+    public fun buy(n: u64): u64 {
+        let cost = pricing::price(n);
+        cost
+    }
+}
+";
+
+const PRICING: &str = "\
+module 0x0::pricing {
+    public fun price(base: u64): u64 {
+        let total = base + 1;
+        total
+    }
+}
+";
+
+/// Byte offset of the first occurrence of `needle` in `text`.
+fn at(text: &str, needle: &str) -> u32 {
+    text.find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} not in text")) as u32
+}
+
+/// The 1-based (line, column) of byte `offset` in `text`, computed here.
+fn line_col(text: &str, offset: u32) -> (u32, u32) {
+    let before = &text[..offset as usize];
+    let line = before.matches('\n').count() as u32 + 1;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1) as u32;
+    (line, offset - line_start + 1)
+}
+
+/// The start of the line holding `needle` (its leading whitespace).
+fn line_start_of(text: &str, needle: &str) -> u32 {
+    let offset = at(text, needle) as usize;
+    text[..offset].rfind('\n').map_or(0, |i| i + 1) as u32
+}
+
+fn loc(start: u32, len: u32) -> serde_json::Value {
+    serde_json::json!({"file_hash": "00", "start": start, "end": start + len})
+}
+
+/// Write the package under `root` and return the path of `shop.move`.
+fn write_package(root: &Path) -> PathBuf {
+    let sources = root.join("sources");
+    let info = root.join("build").join("Shop").join("debug_info");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(sources.join("shop.move"), SHOP).unwrap();
+    std::fs::write(sources.join("pricing.move"), PRICING).unwrap();
+
+    let shop = serde_json::json!({
+        "module_name": ["0x0", "shop"],
+        "function_map": {
+            "0": {
+                "definition_location": loc(at(SHOP, "buy"), 3),
+                "parameters": [["n#0#0", loc(at(SHOP, "n: u64"), 1)]],
+                "locals": [["cost#1#0", loc(at(SHOP, "cost ="), 4)]],
+                "code_map": {
+                    "0": loc(at(SHOP, "let cost"), 3),
+                    // A range that starts exactly where a line starts.
+                    "1": loc(line_start_of(SHOP, "        cost\n"), 12),
+                }
+            },
+            // A function whose name range lies outside the text.
+            "7": {
+                "definition_location": loc(10_000, 4),
+                "parameters": [["ghost#0#0", loc(0, 1)]],
+                "code_map": {"0": loc(0, 1)}
+            }
+        }
+    });
+    let pricing = serde_json::json!({
+        "module_name": ["0x0", "pricing"],
+        "function_map": {
+            "0": {
+                "definition_location": loc(at(PRICING, "price"), 5),
+                "parameters": [["base#0#0", loc(at(PRICING, "base:"), 4)]],
+                "locals": [["total#1#0", loc(at(PRICING, "total ="), 5)]],
+                "code_map": {
+                    "0": loc(at(PRICING, "let total"), 3),
+                    "1": loc(at(PRICING, "total\n"), 5),
+                }
+            }
+        }
+    });
+    std::fs::write(info.join("shop.json"), shop.to_string()).unwrap();
+    std::fs::write(info.join("pricing.json"), pricing.to_string()).unwrap();
+    sources.join("shop.move")
+}
+
+#[test]
+fn a_local_package_is_discovered_from_a_source_file_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop_move = write_package(dir.path());
+    let info = DebugInfo::discover(&shop_move);
+    assert_eq!(info.module_count(), 2);
+
+    let buy = info.function("shop", 0).expect("shop::buy");
+    assert_eq!(buy.name, "buy");
+    assert_eq!(buy.definition_line, line_col(SHOP, at(SHOP, "buy")).0);
+    // Slots are numbered parameters first, scope suffixes stripped.
+    assert_eq!(buy.slot_name(0), Some("n"));
+    assert_eq!(buy.slot_name(1), Some("cost"));
+    assert_eq!(buy.slot_name(2), None);
+
+    let (line, column) = line_col(SHOP, at(SHOP, "let cost"));
+    assert_eq!(buy.pc_to_line(0), Some(line));
+    assert_eq!(buy.pc_to_column(0), Some(column));
+    assert_eq!(column, 9, "the fixture indents the body by eight spaces");
+
+    // A range starting at a line start is on that line, column 1.
+    let (line, column) = line_col(SHOP, line_start_of(SHOP, "        cost\n"));
+    assert_eq!(column, 1);
+    assert_eq!(buy.pc_to_line(1), Some(line));
+    assert_eq!(buy.pc_to_column(1), Some(1));
+
+    // An entry whose name range is not in the text names no function.
+    assert!(info.function("shop", 7).is_none());
+
+    assert_eq!(
+        info.module_source_path("", "pricing"),
+        Some(dir.path().join("sources").join("pricing.move").as_path())
+    );
+}
+
+/// Convert `trace` against the package's debug info, in memory.
+fn convert_in_package(shop_move: &Path, trace: &str) -> Vec<TraceLowLevelEvent> {
+    let mut writer = NonStreamingTraceWriter::new("shop", &[]);
+    converter::convert_trace_into_writer_with_options(
+        trace.as_bytes(),
+        &SourceMapResolver::empty(),
+        shop_move,
+        &mut writer,
+        ConverterOptions::default(),
+    )
+    .expect("conversion succeeds");
+    writer.events
+}
+
+const SHOP_TRACE: &[&str] = &[
+    r#"{"version":3}"#,
+    r#"{"OpenFrame":{"frame":{"frame_id":1,"function_name":"buy","module":{"address":"0x0","name":"shop"},"binary_member_index":0,"type_instantiation":[],"parameters":[{"RuntimeValue":{"value":{"type":"U64","value":4}}}],"return_types":[],"locals_types":[],"is_native":false},"gas_left":1000}}"#,
+    r#"{"Instruction":{"type_parameters":[],"pc":0,"gas_left":999,"instruction":"CALL"}}"#,
+    r#"{"OpenFrame":{"frame":{"frame_id":5,"function_name":"price","module":{"address":"0x0","name":"pricing"},"binary_member_index":0,"type_instantiation":[],"parameters":[{"RuntimeValue":{"value":{"type":"U64","value":4}}}],"return_types":[],"locals_types":[],"is_native":false},"gas_left":990}}"#,
+    r#"{"Instruction":{"type_parameters":[],"pc":0,"gas_left":989,"instruction":"ADD"}}"#,
+    // A local of a frame that is not on the stack: named as the running
+    // frame's slot.
+    r#"{"Effect":{"Write":{"location":{"Local":[42,1]},"root_value_after_write":{"RuntimeValue":{"value":{"type":"U64","value":5}}}}}}"#,
+    r#"{"CloseFrame":{"frame_id":5,"return_":[{"RuntimeValue":{"value":{"type":"U64","value":5}}}],"gas_left":980}}"#,
+    r#"{"CloseFrame":{"frame_id":1,"return_":[],"gas_left":970}}"#,
+];
+
+#[test]
+fn functions_are_located_in_their_own_module_file_at_their_definition_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop_move = write_package(dir.path());
+    let events = convert_in_package(&shop_move, &SHOP_TRACE.join("\n"));
+
+    // Path ids are handed out in first-registration order.
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for e in &events {
+        if let TraceLowLevelEvent::Path(p) = e
+            && !paths.contains(p)
+        {
+            paths.push(p.clone());
+        }
+    }
+    let located: Vec<(String, PathBuf, i64)> = events
+        .iter()
+        .filter_map(|e| match e {
+            TraceLowLevelEvent::Function(f) => {
+                Some((f.name.clone(), paths[f.path_id.0].clone(), f.line.0))
+            }
+            _ => None,
+        })
+        .collect();
+    let pricing_move = dir.path().join("sources").join("pricing.move");
+    assert!(
+        located.contains(&(
+            "pricing::price".to_string(),
+            pricing_move,
+            line_col(PRICING, at(PRICING, "price")).0 as i64
+        )),
+        "{located:?}"
+    );
+    assert!(
+        located.contains(&(
+            "buy".to_string(),
+            shop_move.clone(),
+            line_col(SHOP, at(SHOP, "buy")).0 as i64
+        )),
+        "{located:?}"
+    );
+}
+
+#[test]
+fn a_local_of_a_frame_not_on_the_stack_is_named_by_the_running_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop_move = write_package(dir.path());
+    let events = convert_in_package(&shop_move, &SHOP_TRACE.join("\n"));
+    let names: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            TraceLowLevelEvent::VariableName(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    // Slot 1 of `pricing::price` is `total`; of `shop::buy`, `cost`.
+    assert!(names.contains(&"total"), "{names:?}");
+    assert!(!names.contains(&"cost"), "{names:?}");
+}
+
+#[test]
+fn steps_carry_the_debug_info_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop_move = write_package(dir.path());
+    let out = dir.path().join("ct-out");
+    let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    converter::convert_trace_with_options(
+        SHOP_TRACE.join("\n").as_bytes(),
+        &SourceMapResolver::empty(),
+        &shop_move,
+        &out,
+        ConverterOptions::default().for_ct_record_flow(),
+    )
+    .expect("conversion succeeds");
+    let ct = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .expect("a .ct container");
+    let reader = NimTraceReaderHandle::open(ct.to_str().unwrap()).expect("bundle opens");
+    assert!(reader.has_column_aware_steps());
+    let paths: Vec<PathBuf> = (0..reader.path_count())
+        .map(|id| PathBuf::from(reader.path(id).unwrap()))
+        .collect();
+    let n = reader.step_count();
+    let (mut path_ids, mut lines, mut columns) = (
+        vec![0; n as usize],
+        vec![0; n as usize],
+        vec![0; n as usize],
+    );
+    reader
+        .step_locations_with_columns(0, n, &mut path_ids, &mut lines, &mut columns)
+        .unwrap();
+    let steps: Vec<(String, u64, u64)> = (0..n as usize)
+        .map(|i| {
+            let name = paths[path_ids[i] as usize]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            (name, lines[i], columns[i])
+        })
+        .collect();
+    let (line, column) = line_col(PRICING, at(PRICING, "let total"));
+    assert!(
+        steps.contains(&("pricing.move".to_string(), line as u64, column as u64)),
+        "no step at pricing.move:{line}:{column} in {steps:?}"
+    );
+    // The entry step is the trace start, on the first instruction's line.
+    let (line, _) = line_col(SHOP, at(SHOP, "let cost"));
+    assert_eq!(
+        (steps[0].0.as_str(), steps[0].1),
+        ("shop.move", line as u64),
+        "{steps:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn addresses_normalise_to_64_lowercase_hex_digits() {
+    let one = format!("{:0>64}", "1");
+    assert_eq!(normalize_address("0x1"), one);
+    assert_eq!(normalize_address("0X1"), one);
+    assert_eq!(normalize_address("1"), one);
+    assert_eq!(normalize_address("0xAbC"), format!("{:0>64}", "abc"));
+    assert_eq!(normalize_address("0XABC"), format!("{:0>64}", "abc"));
+}
+
+#[test]
+fn line_lengths_count_every_line_and_no_phantom_last_line() {
+    assert_eq!(compute_line_lengths("ab\nc\n"), vec![2, 1]);
+    assert_eq!(compute_line_lengths("ab\nc"), vec![2, 1]);
+    assert_eq!(compute_line_lengths("ab\r\n\n"), vec![3, 0]);
+    assert_eq!(compute_line_lengths(""), Vec::<u32>::new());
+}
+
+// ---------------------------------------------------------------------------
+// Aptos disassembly
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_blank_line_ends_a_disassembled_function_body() {
+    let masm = "\
+module 0x1::demo
+// Function definition at index 0
+public fun do_thing_2(l0: u64): u64
+    copy_loc l0
+    ret
+
+struct Foo has drop
+    x: u64
+";
+    let parsed = parse_aptos_disassembly(masm).unwrap();
+    let f = &parsed.functions[&0];
+    // Names keep their underscores and digits.
+    assert_eq!(f.name, "do_thing_2");
+    assert_eq!(f.pc_to_line(1), Some(5));
+    assert_eq!(
+        f.pc_to_line(2),
+        None,
+        "text after the blank line is no instruction"
+    );
+    assert_eq!(f.pc_to_line.len(), 2);
+}
+
+#[test]
+fn a_column_points_at_the_mnemonic_unless_a_branch_label_precedes_it() {
+    let masm = "\
+module 0x1::demo
+// Function definition at index 0
+fun f(): vector<u8>
+    ld_const<vector<u8>> b\"key: value\"
+l3: ret
+";
+    let parsed = parse_aptos_disassembly(masm).unwrap();
+    let f = &parsed.functions[&0];
+    assert_eq!(f.pc_to_column(0), Some(5));
+    assert_eq!(f.pc_to_column(1), Some(5));
+}
+
+#[test]
+fn a_function_definition_without_a_header_is_refused() {
+    let masm = "\
+module 0x1::demo
+// Function definition at index 0
+// Function definition at index 1
+fun g()
+    ret
+";
+    let err = parse_aptos_disassembly(masm).unwrap_err();
+    assert!(err.contains("no header"), "{err}");
+}
