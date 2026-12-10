@@ -857,24 +857,24 @@ fn test_vector_operations_test_via_ct_print_full() {
     assert_bool(&found["elements"][0], true);
     assert_int(&found["elements"][1], 2);
 
-    // `v` as each write left it.  `VEC_POP_BACK` is a bytecode whose
-    // trace effect carries only the vector *before* the pop (no `Write`
-    // follows), so the two removals do not appear on their own: the
-    // swap inside `swap_remove` shows `[10, 40, 30, 20]`, and the next
-    // write the trace carries is `reverse` leaving `[40, 10]`.  `append`
-    // pushes the other vector's elements one at a time.
+    // `v` after each mutation.  `swap_remove` swaps the removed element
+    // to the back and pops it; `VEC_POP_BACK` carries only the vector
+    // before the pop, so the recorder writes the vector without its last
+    // element.  `append` pushes the other vector's elements one at a time.
     let history: Vec<Vec<i64>> = var_history(&doc, "v").iter().map(ints).collect();
     assert_eq!(
         history,
         [
             vec![10, 20, 30, 40],
             vec![10, 40, 30, 20],
+            vec![10, 40, 30],
+            vec![10, 40],
             vec![40, 10],
             vec![40, 10, 7],
             vec![40, 10, 7, 8],
             vec![100, 10, 7, 8],
         ],
-        "v after each write the trace carries"
+        "v after each mutation"
     );
 }
 

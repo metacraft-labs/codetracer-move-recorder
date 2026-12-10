@@ -947,6 +947,22 @@ fn convert_events(
                             let val = convert_move_value(inner, &mut type_ids, writer);
                             TraceWriter::register_variable_with_full_value(writer, "popped", val);
                         }
+                        // `VEC_POP_BACK` pops the `&mut vector` it works on
+                        // and pushes the removed element, and no `Write`
+                        // follows: the reference's snapshot is the vector
+                        // *before* the pop.  Write the location's root as
+                        // the pop leaves it, so the variable does not keep
+                        // showing the removed element until its next write.
+                        if prev_instruction.as_deref() == Some("VEC_POP_BACK")
+                            && let TraceValue::MutRef { location, snapshot } = value
+                            && let Some(after) = value_after_pop_back(location, snapshot)
+                        {
+                            let name = location_name(&frame_stack, &debug_info, location);
+                            if !(filter_vm_temps && name.starts_with('%')) {
+                                let val = convert_move_value(&after, &mut type_ids, writer);
+                                TraceWriter::register_variable_with_full_value(writer, &name, val);
+                            }
+                        }
                         // Cache the popped value verbatim so an immediately-
                         // following `Effect::ExecutionError("ABORTED")` can
                         // stitch the abort code into the io_event payload.
@@ -1630,6 +1646,43 @@ fn referenced_value<'a>(
         }
     }
     select(location, snapshot).unwrap_or(snapshot)
+}
+
+/// The root value of `location` once `VEC_POP_BACK` has removed the last
+/// element of the vector the location points at.  `snapshot` is the root
+/// value before the pop; `Indexed` steps select struct fields, variant
+/// fields and vector elements down to the vector.  `None` when the path
+/// does not lead to a non-empty vector.
+fn value_after_pop_back(
+    location: &Location,
+    snapshot: &SerializableMoveValue,
+) -> Option<SerializableMoveValue> {
+    fn path(location: &Location, out: &mut Vec<usize>) -> Option<()> {
+        if let Location::Indexed(parent, index) = location {
+            path(parent, out)?;
+            out.push(usize::try_from(*index).ok()?);
+        }
+        Some(())
+    }
+    let mut indices = Vec::new();
+    path(location, &mut indices)?;
+    let mut root = snapshot.clone();
+    let mut target = &mut root;
+    for index in indices {
+        target = match target {
+            SerializableMoveValue::Struct { value } => &mut value.fields.get_mut(index)?.1,
+            SerializableMoveValue::Variant(variant) => &mut variant.fields.get_mut(index)?.1,
+            SerializableMoveValue::Vector { elements } => elements.get_mut(index)?,
+            _ => return None,
+        };
+    }
+    match target {
+        SerializableMoveValue::Vector { elements } => {
+            elements.pop()?;
+        }
+        _ => return None,
+    }
+    Some(root)
 }
 
 /// Resolve a local-slot index to a human-readable name for the
