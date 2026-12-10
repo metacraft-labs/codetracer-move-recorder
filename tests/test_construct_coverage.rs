@@ -169,7 +169,10 @@ fn ints(v: &Value) -> Vec<i64> {
 }
 
 fn bytes(v: &Value) -> Vec<u8> {
-    ints(v).into_iter().map(|i| u8::try_from(i).expect("byte")).collect()
+    ints(v)
+        .into_iter()
+        .map(|i| u8::try_from(i).expect("byte"))
+        .collect()
 }
 
 fn fields(v: &Value) -> &Vec<Value> {
@@ -185,7 +188,11 @@ fn type_name(doc: &Value, type_id: &Value) -> String {
 /// A Move address as the recorder writes it: 64 lower-case hex digits.
 fn assert_address(v: &Value, expected_hex: &str) {
     assert_eq!(v["kind"], "String", "expected an address String, got {v}");
-    assert_eq!(v["text"].as_str(), Some(format!("{expected_hex:0>64}").as_str()), "{v}");
+    assert_eq!(
+        v["text"].as_str(),
+        Some(format!("{expected_hex:0>64}").as_str()),
+        "{v}"
+    );
 }
 
 /// Decode a `BigInt` value's base64 big-endian magnitude as decimal text.
@@ -235,7 +242,11 @@ fn hex(bytes: &[u8]) -> String {
 fn source_line(package: &str, source: &str, line: u64) -> String {
     let text = std::fs::read_to_string(move_programs().join(package).join("sources").join(source))
         .expect("read fixture source");
-    text.lines().nth(line as usize - 1).expect("line in range").trim().to_string()
+    text.lines()
+        .nth(line as usize - 1)
+        .expect("line in range")
+        .trim()
+        .to_string()
 }
 
 /// The steps of `function`, as `(source text of the step's line, step)`.
@@ -244,8 +255,17 @@ fn steps_in<'a>(doc: &'a Value, package: &str, function: &str) -> Vec<(String, &
         .into_iter()
         .filter(|s| s["function"] == function)
         .map(|s| {
-            let file = s["path"].as_str().expect("path").rsplit('/').next().unwrap().to_string();
-            (source_line(package, &file, s["line"].as_u64().expect("line")), s)
+            let file = s["path"]
+                .as_str()
+                .expect("path")
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_string();
+            (
+                source_line(package, &file, s["line"].as_u64().expect("line")),
+                s,
+            )
         })
         .collect()
 }
@@ -276,7 +296,11 @@ fn var_history(doc: &Value, name: &str) -> Vec<Value> {
 /// Every call that opens also closes, and the counts agree with the header.
 fn assert_balanced(doc: &Value) {
     let entries = events(doc, "call_entry").len();
-    assert_eq!(events(doc, "call_exit").len(), entries, "unbalanced call_entry/call_exit");
+    assert_eq!(
+        events(doc, "call_exit").len(),
+        entries,
+        "unbalanced call_entry/call_exit"
+    );
     assert_eq!(doc["counts"]["calls"].as_u64(), Some(entries as u64));
     assert_eq!(
         doc["counts"]["steps"].as_u64(),
@@ -325,15 +349,28 @@ fn test_abilities_test_via_ct_print_full() {
     let drop = record(name, PKG, "flow_test__abilities_test__test_only_drop", SRC);
     assert_balanced(&drop);
     assert_eq!(function_table(&drop), ["<toplevel>", "test_only_drop"]);
-    let d = &var(steps_in(&drop, PKG, "test_only_drop").last().expect("steps").1, "d")["value"];
+    let d = &var(
+        steps_in(&drop, PKG, "test_only_drop")
+            .last()
+            .expect("steps")
+            .1,
+        "d",
+    )["value"];
     assert_eq!(type_name(&drop, &d["type_id"]), "OnlyDrop");
     assert_int(&fields(d)[0], 11);
 
     let copy = record(name, PKG, "flow_test__abilities_test__test_only_copy", SRC);
     assert_balanced(&copy);
-    assert_eq!(function_table(&copy), ["<toplevel>", "test_only_copy", "unpack_copy"]);
+    assert_eq!(
+        function_table(&copy),
+        ["<toplevel>", "test_only_copy", "unpack_copy"]
+    );
     let unpacks = calls_of(&copy, "unpack_copy");
-    assert_eq!(unpacks.len(), 2, "the original and its copy are both consumed");
+    assert_eq!(
+        unpacks.len(),
+        2,
+        "the original and its copy are both consumed"
+    );
     for call in unpacks {
         let c = arg(call, "c");
         assert_eq!(type_name(&copy, &c["type_id"]), "OnlyCopy");
@@ -358,7 +395,11 @@ fn test_abilities_test_via_ct_print_full() {
     assert_eq!(type_name(&potato, &hot["type_id"]), "HotPotato");
     assert_int(&fields(hot)[0], 33);
     let consume = calls_of(&potato, "consume")[0];
-    assert_eq!(arg(consume, "potato"), hot, "the potato is moved into consume");
+    assert_eq!(
+        arg(consume, "potato"),
+        hot,
+        "the potato is moved into consume"
+    );
     assert_int(return_of(&potato, consume), 33);
     let unpack = steps_in(&potato, PKG, "consume")
         .into_iter()
@@ -377,9 +418,17 @@ fn test_phantom_types_test_via_ct_print_full() {
     const SRC: &str = "phantom_types_test.move";
     let name = "test_phantom_types_test_via_ct_print_full";
 
-    let both = record(name, PKG, "flow_test__phantom_types_test__test_phantom_types", SRC);
+    let both = record(
+        name,
+        PKG,
+        "flow_test__phantom_types_test__test_phantom_types",
+        SRC,
+    );
     assert_balanced(&both);
-    assert_eq!(function_table(&both), ["<toplevel>", "test_phantom_types", "mint", "burn"]);
+    assert_eq!(
+        function_table(&both),
+        ["<toplevel>", "test_phantom_types", "mint", "burn"]
+    );
     let mints = calls_of(&both, "mint");
     assert_eq!(mints.len(), 2);
     let usd = return_of(&both, mints[0]);
@@ -393,8 +442,14 @@ fn test_phantom_types_test_via_ct_print_full() {
     assert_eq!(arg(burns[1], "c")["type_id"], eur["type_id"]);
 
     for (trace, expected) in [
-        ("flow_test__phantom_types_test__test_phantom_usd", "TypedCoin<USD>"),
-        ("flow_test__phantom_types_test__test_phantom_eur", "TypedCoin<EUR>"),
+        (
+            "flow_test__phantom_types_test__test_phantom_usd",
+            "TypedCoin<USD>",
+        ),
+        (
+            "flow_test__phantom_types_test__test_phantom_eur",
+            "TypedCoin<EUR>",
+        ),
     ] {
         let doc = record(name, PKG, trace, SRC);
         assert_balanced(&doc);
@@ -419,7 +474,12 @@ fn test_generic_constraints_test_via_ct_print_full() {
     assert_balanced(&doc);
     assert_eq!(
         function_table(&doc),
-        ["<toplevel>", "test_generic_constraints", "store_value", "discard"]
+        [
+            "<toplevel>",
+            "test_generic_constraints",
+            "store_value",
+            "discard"
+        ]
     );
     let stores = calls_of(&doc, "store_value");
     assert_eq!(stores.len(), 2);
@@ -457,7 +517,10 @@ fn test_tx_context_test_via_ct_print_full() {
     let ctx = arg(mint[0], "ctx");
     assert_eq!(ctx["kind"], "Reference", "{ctx}");
     assert_eq!(ctx["mutable"].as_bool(), Some(true));
-    assert_eq!(type_name(&doc, &ctx["dereferenced"]["type_id"]), "TxContext");
+    assert_eq!(
+        type_name(&doc, &ctx["dereferenced"]["type_id"]),
+        "TxContext"
+    );
 
     let sender = calls_of(&doc, "tx_context::sender");
     assert_eq!(sender.len(), 1, "one sender() call from mint");
@@ -547,7 +610,10 @@ fn test_dynamic_field_test_via_ct_print_full() {
     let parent_uid = arg(add[0], "arg0");
     assert_eq!(parent_uid["kind"], "Reference");
     assert_eq!(parent_uid["mutable"].as_bool(), Some(true));
-    assert_eq!(type_name(&doc, &parent_uid["dereferenced"]["type_id"]), "UID");
+    assert_eq!(
+        type_name(&doc, &parent_uid["dereferenced"]["type_id"]),
+        "UID"
+    );
     assert_eq!(bytes(arg(add[0], "arg1")), key);
     assert_int(arg(add[0], "arg2"), 42);
     assert_eq!(return_of(&doc, add[0])["kind"], "Void");
@@ -585,7 +651,10 @@ fn test_module_init_test_via_ct_print_full() {
     assert_eq!(init[0]["depth"].as_u64(), Some(2));
     let ctx = arg(init[0], "ctx");
     assert_eq!(ctx["mutable"].as_bool(), Some(true));
-    assert_eq!(type_name(&doc, &ctx["dereferenced"]["type_id"]), "TxContext");
+    assert_eq!(
+        type_name(&doc, &ctx["dereferenced"]["type_id"]),
+        "TxContext"
+    );
     let inside: Vec<String> = call_tree(&doc)
         .into_iter()
         .skip_while(|(f, _)| f != "init")
@@ -594,12 +663,17 @@ fn test_module_init_test_via_ct_print_full() {
         .filter(|(_, depth)| *depth == 3)
         .map(|(f, _)| f)
         .collect();
-    assert_eq!(inside, ["object::new", "tx_context::sender", "transfer::transfer"]);
+    assert_eq!(
+        inside,
+        ["object::new", "tx_context::sender", "transfer::transfer"]
+    );
     let bootstrap = arg(calls_of(&doc, "transfer::transfer")[0], "arg0");
     assert_eq!(type_name(&doc, &bootstrap["type_id"]), "Bootstrap");
     let steps = steps_in(&doc, "flow_test", "init");
     assert!(
-        steps.iter().any(|(text, _)| text.starts_with("let bs = Bootstrap")),
+        steps
+            .iter()
+            .any(|(text, _)| text.starts_with("let bs = Bootstrap")),
         "init's body is stepped through: {:?}",
         steps.iter().map(|(t, _)| t).collect::<Vec<_>>()
     );
@@ -629,9 +703,17 @@ fn test_variant_constructors_test_uses_variant_value_record() {
         assert_eq!(s["kind"], "Variant", "{s}");
         assert_eq!(type_name(&doc, &s["type_id"]), "Status");
         assert_eq!(s["contents"]["kind"], "Struct", "{s}");
-        seen.push(s["discriminator"].as_str().expect("discriminator").to_string());
+        seen.push(
+            s["discriminator"]
+                .as_str()
+                .expect("discriminator")
+                .to_string(),
+        );
     }
-    assert_eq!(seen, ["Status::Pending", "Status::Active", "Status::Failed"]);
+    assert_eq!(
+        seen,
+        ["Status::Pending", "Status::Active", "Status::Failed"]
+    );
     for step in events(&doc, "step") {
         for v in step["vars"].as_array().expect("vars") {
             if v["type_name"] == "Status" {
@@ -647,17 +729,29 @@ fn test_variant_constructors_test_uses_variant_value_record() {
 fn test_variant_constructors_test_via_ct_print_full() {
     let doc = variant_recording("test_variant_constructors_test_via_ct_print_full");
     assert_balanced(&doc);
-    assert_eq!(function_table(&doc), ["<toplevel>", "test_variant_constructors", "describe"]);
+    assert_eq!(
+        function_table(&doc),
+        ["<toplevel>", "test_variant_constructors", "describe"]
+    );
     let describes = calls_of(&doc, "describe");
     assert_eq!(describes.len(), 3);
-    let payloads: Vec<&Vec<Value>> = describes.iter().map(|c| fields(&arg(c, "s")["contents"])).collect();
+    let payloads: Vec<&Vec<Value>> = describes
+        .iter()
+        .map(|c| fields(&arg(c, "s")["contents"]))
+        .collect();
     assert!(payloads[0].is_empty(), "Pending has no payload");
     assert_eq!(payloads[1].len(), 1);
     assert_int(&payloads[1][0], 5);
     assert_eq!(payloads[2].len(), 1);
     assert_eq!(bytes(&payloads[2][0]), b"oops");
-    let results: Vec<Vec<u8>> = describes.iter().map(|c| bytes(return_of(&doc, c))).collect();
-    assert_eq!(results, [b"pending".to_vec(), b"active".to_vec(), b"oops".to_vec()]);
+    let results: Vec<Vec<u8>> = describes
+        .iter()
+        .map(|c| bytes(return_of(&doc, c)))
+        .collect();
+    assert_eq!(
+        results,
+        [b"pending".to_vec(), b"active".to_vec(), b"oops".to_vec()]
+    );
     // Each arm's body is stepped on its own source line.
     let lines: Vec<String> = steps_in(&doc, "flow_test", "describe")
         .into_iter()
@@ -668,7 +762,10 @@ fn test_variant_constructors_test_via_ct_print_full() {
         "Status::Active(_) => b\"active\",",
         "Status::Failed(reason) => reason,",
     ] {
-        assert!(lines.iter().any(|l| l == arm), "no step on `{arm}`: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l == arm),
+            "no step on `{arm}`: {lines:?}"
+        );
     }
 }
 
@@ -760,18 +857,24 @@ fn test_vector_operations_test_via_ct_print_full() {
     assert_bool(&found["elements"][0], true);
     assert_int(&found["elements"][1], 2);
 
+    // `v` as each write left it.  `VEC_POP_BACK` is a bytecode whose
+    // trace effect carries only the vector *before* the pop (no `Write`
+    // follows), so the two removals do not appear on their own: the
+    // swap inside `swap_remove` shows `[10, 40, 30, 20]`, and the next
+    // write the trace carries is `reverse` leaving `[40, 10]`.  `append`
+    // pushes the other vector's elements one at a time.
     let history: Vec<Vec<i64>> = var_history(&doc, "v").iter().map(ints).collect();
     assert_eq!(
         history,
         [
             vec![10, 20, 30, 40],
-            vec![10, 40, 30],
-            vec![10, 40],
+            vec![10, 40, 30, 20],
             vec![40, 10],
+            vec![40, 10, 7],
             vec![40, 10, 7, 8],
             vec![100, 10, 7, 8],
         ],
-        "v after each mutation"
+        "v after each write the trace carries"
     );
 }
 
@@ -810,8 +913,22 @@ fn test_string_test_via_ct_print_full() {
     assert_eq!(text(return_of(&doc, sub)), "hello");
     let length = calls_of(&doc, "string::length")[0];
     assert_int(return_of(&doc, length), 11);
+    // `string::append` writes through `&mut s` one byte at a time
+    // (`vector::append` pushes each byte), so every intermediate value is
+    // in the recording.
     let history: Vec<String> = var_history(&doc, "s").iter().map(text).collect();
-    assert_eq!(history, ["hello", "hello world"]);
+    assert_eq!(
+        history,
+        [
+            "hello",
+            "hello ",
+            "hello w",
+            "hello wo",
+            "hello wor",
+            "hello worl",
+            "hello world"
+        ]
+    );
 }
 
 // ===========================================================================
@@ -834,7 +951,13 @@ fn test_hash_builtins_test_via_ct_print_full() {
     assert_balanced(&doc);
     assert_eq!(
         function_table(&doc),
-        ["<toplevel>", "test_hash_builtins", "bcs::to_bytes", "hash::sha2_256", "hash::sha3_256"]
+        [
+            "<toplevel>",
+            "test_hash_builtins",
+            "bcs::to_bytes",
+            "hash::sha2_256",
+            "hash::sha3_256"
+        ]
     );
     let to_bytes = calls_of(&doc, "bcs::to_bytes")[0];
     let point = &arg(to_bytes, "arg0")["dereferenced"];
@@ -872,7 +995,10 @@ fn test_native_fun_test_via_ct_print_full() {
         "native_fun_test.move",
     );
     assert_balanced(&doc);
-    assert_eq!(function_table(&doc), ["<toplevel>", "test_native_fun", "hash::sha2_256"]);
+    assert_eq!(
+        function_table(&doc),
+        ["<toplevel>", "test_native_fun", "hash::sha2_256"]
+    );
     let n_step = steps_in(&doc, PKG, "test_native_fun")
         .into_iter()
         .find(|(text, _)| text == "let n = vector::length(&v);")
@@ -886,7 +1012,10 @@ fn test_native_fun_test_via_ct_print_full() {
         hex(&bytes(return_of(&doc, sha2[0]))),
         "36bbe50ed96841d10443bcb670d6554f0a34b761be67ec9c4a8ad2c0c44ca42c"
     );
-    assert_eq!(sha2[0]["entry_step"], sha2[0]["exit_step"], "no step inside the native");
+    assert_eq!(
+        sha2[0]["entry_step"], sha2[0]["exit_step"],
+        "no step inside the native"
+    );
     let owned = steps_in(&doc, PKG, "hash::sha2_256");
     assert_eq!(owned.len(), 1, "only the call site");
     assert_eq!(owned[0].0, "let digest = std::hash::sha2_256(v);");
@@ -915,7 +1044,8 @@ fn test_event_emit_test_via_ct_print_full() {
     assert_eq!(doc["counts"]["io_events"].as_u64(), Some(1));
     assert_eq!(io[0]["io_kind"], "TraceLogEvent");
     assert_eq!(io[0]["metadata"], "MoveEvent");
-    let payload: Value = serde_json::from_str(io[0]["text"].as_str().expect("text")).expect("JSON payload");
+    let payload: Value =
+        serde_json::from_str(io[0]["text"].as_str().expect("text")).expect("JSON payload");
     assert_eq!(
         payload,
         serde_json::json!({
@@ -956,10 +1086,19 @@ fn test_friend_visibility_test_via_ct_print_full() {
     let reveal = calls_of(&doc, "secrets::reveal")[0];
     assert_int(return_of(&doc, reveal), 42);
     assert_int(return_of(&doc, calls_of(&doc, "query")[0]), 42);
-    let in_reveal: Vec<String> = steps_in(&doc, PKG, "secrets::reveal").into_iter().map(|(t, _)| t).collect();
+    let in_reveal: Vec<String> = steps_in(&doc, PKG, "secrets::reveal")
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
     assert_eq!(in_reveal, ["42"]);
-    let in_query: Vec<String> = steps_in(&doc, PKG, "query").into_iter().map(|(t, _)| t).collect();
-    assert!(in_query.contains(&"secrets::reveal()".to_string()), "{in_query:?}");
+    let in_query: Vec<String> = steps_in(&doc, PKG, "query")
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert!(
+        in_query.contains(&"secrets::reveal()".to_string()),
+        "{in_query:?}"
+    );
 }
 
 /// A `public(package)` function of `pkg_lib` called from `pkg_app`.
@@ -983,13 +1122,24 @@ fn test_public_package_test_via_ct_print_full() {
         ]
     );
     assert_int(return_of(&doc, calls_of(&doc, "pkg_lib::helper")[0]), 7);
-    let in_helper: Vec<String> = steps_in(&doc, PKG, "pkg_lib::helper").into_iter().map(|(t, _)| t).collect();
-    assert_eq!(in_helper, ["public(package) fun helper(): u64 { 7 }"]);
-    let v_step = steps_in(&doc, PKG, "test_public_package")
+    let in_helper: Vec<String> = steps_in(&doc, PKG, "pkg_lib::helper")
         .into_iter()
-        .find(|(text, _)| text == "let v = call_helper();")
-        .expect("a step on the call line");
-    assert_eq!(v_step.1["path"].as_str().map(|p| p.ends_with("public_package_test.move")), Some(true));
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(in_helper, ["public(package) fun helper(): u64 { 7 }"]);
+    // The recording's entry step (owned by `<toplevel>`, which the
+    // converter seeds with the first instruction's line) is the call
+    // line; the test function's own step is the `assert!` after it.
+    let entry: Vec<String> = steps_in(&doc, PKG, "<toplevel>")
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(entry, ["let v = call_helper();"]);
+    let in_test: Vec<String> = steps_in(&doc, PKG, "test_public_package")
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(in_test, ["assert!(v == 7, 0);"]);
 }
 
 /// `@0x1cafe`, `@flow_test` (0x0 in Move.toml) and `@std` (0x1), each
@@ -1003,7 +1153,10 @@ fn test_address_literals_test_via_ct_print_full() {
         "address_literals_test.move",
     );
     assert_balanced(&doc);
-    assert_eq!(function_table(&doc), ["<toplevel>", "test_address_literals", "id_addr"]);
+    assert_eq!(
+        function_table(&doc),
+        ["<toplevel>", "test_address_literals", "id_addr"]
+    );
     let ids = calls_of(&doc, "id_addr");
     assert_eq!(ids.len(), 3);
     for (call, expected) in ids.iter().zip(["1cafe", "0", "1"]) {
@@ -1037,7 +1190,11 @@ fn test_multi_test_module_test_per_test_isolation() {
     );
     let expected: [(&str, &[&str], i64); 3] = [
         ("test_add", &["<toplevel>", "test_add", "add"], 5),
-        ("test_double", &["<toplevel>", "test_double", "double", "add"], 8),
+        (
+            "test_double",
+            &["<toplevel>", "test_double", "double", "add"],
+            8,
+        ),
         ("test_square", &["<toplevel>", "test_square", "square"], 36),
     ];
     for (test, functions, result) in expected {
@@ -1066,9 +1223,16 @@ fn test_wide_integer_test_via_ct_print_full() {
         "wide_integer_test.move",
     );
     assert_balanced(&doc);
-    assert_eq!(function_table(&doc), ["<toplevel>", "test_wide_integer", "widths"]);
+    assert_eq!(
+        function_table(&doc),
+        ["<toplevel>", "test_wide_integer", "widths"]
+    );
     let widths = calls_of(&doc, "widths")[0];
-    let expect_int = [("a", "u8", 200i64), ("b", "u16", 40_000), ("c", "u32", 3_000_000_000)];
+    let expect_int = [
+        ("a", "u8", 200i64),
+        ("b", "u16", 40_000),
+        ("c", "u32", 3_000_000_000),
+    ];
     for (name, ty, value) in expect_int {
         let v = arg(widths, name);
         assert_eq!(type_name(&doc, &v["type_id"]), ty);

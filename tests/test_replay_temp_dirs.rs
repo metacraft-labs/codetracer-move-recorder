@@ -90,7 +90,7 @@ impl Sandbox {
 
 fn sui_fixture() -> PathBuf {
     manifest_dir()
-        .join("test-programs/move/flow_test/traces/flow_test__flow_test__test_arithmetic.json.zst")
+        .join("test-programs/move/flow_test/traces/flow_test__flow_test__test_computation.json.zst")
 }
 
 /// A `sui` that answers `--version`, and for `replay` writes the fixture
