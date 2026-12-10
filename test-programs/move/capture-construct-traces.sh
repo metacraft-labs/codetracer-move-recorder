@@ -4,7 +4,7 @@
 #
 #   flow_test/traces/flow_test__<module>__<test>.json.zst
 #   flow_test/build/flow_test/debug_info/<module>.json
-#   friend_visibility/traces/friend_visibility__<module>__<test>.json.zst
+#   friend_visibility/traces/flow_test__<module>__<test>.json.zst
 #   friend_visibility/build/friend_visibility/debug_info/<module>.json
 #
 # Every trace is a real `sui move test --trace` capture of the fixture
@@ -17,13 +17,15 @@
 # `from_file_path` written package-relative (`sources/<file>.move`), so the
 # fixture names no host path.
 #
-# Usage (needs `sui` and `python3` on PATH):
+# Usage (needs `sui` 1.82.3, `python3` and `zstd` on PATH):
 #
 #   test-programs/move/capture-construct-traces.sh          # rewrite
 #   test-programs/move/capture-construct-traces.sh --check  # verify
 #
 # `--check` exits non-zero when a committed trace or debug-info file differs
-# from what the toolchain produces now (traces are compared decompressed).
+# from what the toolchain produces now (traces are compared decompressed),
+# or when a construct trace or debug-info file is committed that the
+# toolchain does not produce at all.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -35,7 +37,16 @@ case "${1:-}" in
   *) echo "usage: $0 [--check]" >&2; exit 2 ;;
 esac
 
-command -v sui >/dev/null || { echo "error: sui not on PATH" >&2; exit 1; }
+for tool in sui python3 zstd; do
+  command -v "$tool" >/dev/null || { echo "error: $tool not on PATH" >&2; exit 1; }
+done
+# The traces are what this sui version records; another version records
+# different gas figures and code maps.
+sui_version=$(sui --version)
+case "$sui_version" in
+  "sui 1.82.3-"*) ;;
+  *) echo "error: the fixtures are captures of sui 1.82.3, found: $sui_version" >&2; exit 1 ;;
+esac
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -76,11 +87,23 @@ with open(dst, "w") as f:
 PY
 }
 
+# Every committed file the toolchain produced in this run.
+produced_list="$work/produced"
+: >"$produced_list"
+
 emit() { # <produced file> <committed file> <decompress?>
   local produced=$1 committed=$2 zst=${3:-}
+  echo "$committed" >>"$produced_list"
   if [ "$mode" = check ]; then
     if [ -n "$zst" ]; then
-      if ! cmp -s <(zstd -dc "$produced") <(zstd -dc "$committed" 2>/dev/null); then
+      # Decompress to files, so a failing zstd stops the check instead of
+      # comparing two empty streams.
+      zstd -q -dc "$produced" >"$work/produced.json"
+      if [ ! -f "$committed" ]; then
+        echo "error: $committed is missing" >&2; status=1
+      elif ! zstd -q -dc "$committed" >"$work/committed.json"; then
+        echo "error: $committed does not decompress" >&2; status=1
+      elif ! cmp -s "$work/produced.json" "$work/committed.json"; then
         echo "error: $committed differs from the toolchain's capture" >&2; status=1
       fi
     elif ! cmp -s "$produced" "$committed"; then
@@ -123,5 +146,23 @@ capture() { # <package dir name> <source files...>
 
 capture flow_test $(cd "$here/flow_test/sources" && ls ./*_test.move | sed "s|^\./||" | grep -vx flow_test.move)
 capture friend_visibility friend_visibility_test.move
+
+if [ "$mode" = check ]; then
+  # A committed construct file that no capture produced: written by hand,
+  # or left over from a fixture that is gone.  `flow_test.move`'s own
+  # traces and debug info (flow_test__flow_test__*, flow_test.json) are
+  # maintained elsewhere; the three flow_test__flow_test__test_{resources,
+  # signer,table} traces are Aptos-only NDJSON that no Sui capture can
+  # replace and are named as such by their tests.
+  while IFS= read -r f; do
+    grep -qxF "$f" "$produced_list" && continue
+    echo "error: ${f#"$here"/} is committed but no capture produces it" >&2; status=1
+  done < <(
+    find "$here/flow_test/traces" -name 'flow_test__*.json.zst' ! -name 'flow_test__flow_test__*'
+    find "$here/flow_test/build/flow_test/debug_info" -maxdepth 1 -name '*.json' ! -name flow_test.json
+    find "$here/friend_visibility/traces" -name '*.json.zst'
+    find "$here/friend_visibility/build/friend_visibility/debug_info" -maxdepth 1 -name '*.json'
+  )
+fi
 
 exit $status
