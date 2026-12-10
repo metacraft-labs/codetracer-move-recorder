@@ -508,11 +508,17 @@ fn convert_events(
     // resolve lines, using the debug info of the *enclosing* frame.  Push
     // on `OpenFrame`, pop on `CloseFrame`.
     let mut frame_stack: Vec<FrameKey> = Vec::new();
-    // The module of the outer (toplevel) frame.  A callee in any other
-    // module (user code across a `friend` boundary, or the framework) is
-    // named `module::name` in the function table; see
-    // `qualified_function_name`.
-    let mut outer_module: Option<String> = None;
+    // The module of the outer (toplevel) frame, as (normalized address,
+    // name).  A callee in any other module (user code across a `friend`
+    // boundary, or the framework) is named `module::name` in the function
+    // table; see `qualified_function_name`.
+    let mut outer_module: Option<(String, String)> = None;
+    // Which function owns each Sui function-table name, as (normalized
+    // address, module, function).  Two modules of the same name at
+    // different addresses (`std::bcs` and `sui::bcs`) give the same
+    // `module::name`; the function that meets a name already owned by
+    // another is named by its full id (`0x2::bcs::to_bytes`) instead.
+    let mut name_owners: HashMap<String, (String, String, String)> = HashMap::new();
     // Track the most recently observed Move VM `Instruction` mnemonic and the
     // value of the most recent `Effect::Pop`.  These two pieces of state are
     // needed solely to recover the abort code on `Effect::ExecutionError`:
@@ -600,7 +606,10 @@ fn convert_events(
 
                 let is_toplevel = outer_module.is_none();
                 if is_toplevel {
-                    outer_module = Some(frame.module.name.clone());
+                    outer_module = Some((
+                        normalize_address(&frame.module.address),
+                        frame.module.name.clone(),
+                    ));
 
                     // Surface the toplevel test/entry-function invocation
                     // as a `MoveTestEntry` `TraceLogEvent` so the
@@ -665,11 +674,28 @@ fn convert_events(
                 // rule below would name every frame by its bare name.
                 let display_name = match chain {
                     MoveChain::Aptos => aptos_function_id(&frame.module, &frame.function_name),
-                    MoveChain::Sui => qualified_function_name(
-                        outer_module.as_deref(),
-                        &frame.module,
-                        &frame.function_name,
-                    ),
+                    MoveChain::Sui => {
+                        let name = qualified_function_name(
+                            outer_module.as_ref().map(|(a, n)| (a.as_str(), n.as_str())),
+                            &frame.module,
+                            &frame.function_name,
+                        );
+                        let owner = (
+                            normalize_address(&frame.module.address),
+                            frame.module.name.clone(),
+                            frame.function_name.clone(),
+                        );
+                        match name_owners.get(&name) {
+                            Some(existing) if *existing != owner => {
+                                aptos_function_id(&frame.module, &frame.function_name)
+                            }
+                            Some(_) => name,
+                            None => {
+                                name_owners.insert(name.clone(), owner);
+                                name
+                            }
+                        }
+                    }
                 };
                 // A function is located in the file of the module that
                 // defines it, at its definition line, when debug info
@@ -1254,20 +1280,24 @@ fn u128_be_bytes_trimmed(v: u128) -> Vec<u8> {
 
 /// Compute the display name to register in the function table for a
 /// frame of a Sui trace.  A function of the outer (toplevel) frame's own
-/// module keeps its bare name; any other function is named
+/// module (same address and name) keeps its bare name; any other
+/// function is named
 /// `module::function_name`, whether it is user code across a `friend` /
 /// `public(package)` boundary or a framework function.  Framework modules
 /// share short names (`object::new` and `tx_context::new`,
 /// `dynamic_field::borrow` and `option::borrow`), and the function table
 /// is keyed by name, so a bare name would merge distinct functions into
-/// one entry.
+/// one entry.  The caller still has to separate same-named modules at
+/// different addresses (`std::bcs` and `sui::bcs`).
 fn qualified_function_name(
-    outer_module: Option<&str>,
+    outer_module: Option<(&str, &str)>,
     module: &crate::move_types::ModuleId,
     function_name: &str,
 ) -> String {
-    let other_module =
-        outer_module.is_some_and(|outer| outer != module.name && !module.name.is_empty());
+    let other_module = outer_module.is_some_and(|(address, name)| {
+        !module.name.is_empty()
+            && (name != module.name || address != normalize_address(&module.address))
+    });
     if other_module {
         format!("{}::{}", module.name, function_name)
     } else {

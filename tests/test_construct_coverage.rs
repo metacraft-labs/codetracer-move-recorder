@@ -955,11 +955,25 @@ fn test_hash_builtins_test_via_ct_print_full() {
             "<toplevel>",
             "test_hash_builtins",
             "bcs::to_bytes",
+            "0x2::bcs::to_bytes",
             "hash::sha2_256",
             "hash::sha3_256"
         ]
     );
+    // `std::bcs::to_bytes` (0x1) and `sui::bcs::to_bytes` (0x2) share
+    // their module and function name; the one named second carries its
+    // address, so each keeps its own entry.  The Sui one calls the std
+    // one.
+    let test_fn = calls_of(&doc, "test_hash_builtins")[0];
+    let std_calls = calls_of(&doc, "bcs::to_bytes");
+    let sui_calls = calls_of(&doc, "0x2::bcs::to_bytes");
+    assert_eq!((std_calls.len(), sui_calls.len()), (2, 1));
+    assert_eq!(sui_calls[0]["parent_call_key"], test_fn["call_key"]);
+    let parents: Vec<&Value> = std_calls.iter().map(|c| &c["parent_call_key"]).collect();
+    assert_eq!(parents, [&test_fn["call_key"], &sui_calls[0]["call_key"]]);
+    let framed = calls_of(&doc, "0x2::bcs::to_bytes")[0];
     let to_bytes = calls_of(&doc, "bcs::to_bytes")[0];
+    assert_eq!(return_of(&doc, framed), return_of(&doc, to_bytes));
     let point = &arg(to_bytes, "arg0")["dereferenced"];
     assert_eq!(type_name(&doc, &point["type_id"]), "Point");
     assert_int(&fields(point)[0], 3);

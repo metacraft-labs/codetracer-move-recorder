@@ -531,14 +531,16 @@ fn positions_reports_every_step_and_call_without_decoding_values() {
         ]
     );
     assert_eq!(doc["steps"].as_u64(), Some(4));
-    // Calls: the toplevel frame, f and g, entered in that order.
+    // Calls: the toplevel frame, f and g, entered in that order.  g's
+    // module `m` is another package's (another address) than the outer
+    // frame's `m`, so g is named `m::g`.
     let names: Vec<&str> = doc["calls"]
         .as_array()
         .unwrap()
         .iter()
         .map(|c| c["function"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["<toplevel>", "f", "g"]);
+    assert_eq!(names, vec!["<toplevel>", "f", "m::g"]);
     // CONTROL: g is entered after f, so its entry step is later and its depth deeper.
     let calls = doc["calls"].as_array().unwrap();
     assert!(calls[2]["entryStep"].as_u64() > calls[1]["entryStep"].as_u64());
