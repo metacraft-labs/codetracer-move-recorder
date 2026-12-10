@@ -1,0 +1,8 @@
+[package]
+name = "friend_visibility"
+# `friend` declarations and `public(friend)` exist only in the legacy
+# edition; Move 2024 replaces them with `public(package)`.
+edition = "legacy"
+
+[addresses]
+flow_test = "0x0"

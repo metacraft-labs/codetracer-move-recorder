@@ -1,68 +1,56 @@
-/// Move ability-matrix fixture for the recorder.
+/// Ability-matrix fixture: one struct per ability profile, each exercised
+/// in its own `#[test]` function.
 ///
-/// Move's four abilities — `copy`, `drop`, `store`, `key` — govern how
-/// values of a struct type may be used.  In particular, a struct *without*
-/// `drop` is a "hot potato" that must be consumed exactly once
-/// (Move's flagship linear-types feature); the recorder must surface its
-/// lifecycle from construction through consumption.
+/// * `OnlyDrop` has `drop` only: it may fall out of scope unused.
+/// * `OnlyCopy` has `copy` only: it may be duplicated, but every copy must
+///   be consumed explicitly, since it cannot be dropped.
+/// * `HotPotato` has no abilities: the value must be consumed before its
+///   scope ends, here by `consume`, which unpacks it with
+///   `let HotPotato { value } = potato;` into the local `value`.
 ///
-/// The strict pin lives at
-/// `tests/test_full_coverage.rs::test_abilities_via_ct_print_full`.
+/// Strict pin: `tests/test_construct_coverage.rs::test_abilities_test_via_ct_print_full`.
 module flow_test::abilities_test {
+    public struct OnlyDrop has drop { x: u64 }
 
-    /// Hot potato: no abilities (no `drop` ==> must be consumed; no
-    /// `copy` ==> moves are linear; no `store` ==> cannot live in
-    /// global storage).  This is the canonical Move pattern for an
-    /// access-checked operation that must thread through the caller.
-    public struct AccessToken {
-        operation_id: u64,
+    public struct OnlyCopy has copy { x: u64 }
+
+    public struct HotPotato { value: u64 }
+
+    public fun make_potato(value: u64): HotPotato {
+        HotPotato { value }
     }
 
-    /// Mint a hot-potato AccessToken.
-    public fun mint_token(operation_id: u64): AccessToken {
-        AccessToken { operation_id }
+    public fun consume(potato: HotPotato): u64 {
+        let HotPotato { value } = potato;
+        // Used twice, so the compiler stores it in a local rather than
+        // leaving it on the operand stack.
+        assert!(value > 0, 1);
+        value
     }
 
-    /// Consume the hot potato, returning its operation_id.
-    public fun consume_token(t: AccessToken): u64 {
-        let AccessToken { operation_id } = t;
-        operation_id
-    }
-
-    /// A copy + drop struct — both copies and silent drops are legal.
-    public struct Datum has copy, drop {
-        x: u64,
-    }
-
-    /// A store-only struct — must be explicitly destructured but can
-    /// live in global storage of resources that have `key`.
-    public struct StorageItem has store {
-        payload: u64,
-    }
-
-    /// Destroy a StorageItem (required because it lacks `drop`).
-    public fun destroy_storage_item(s: StorageItem): u64 {
-        let StorageItem { payload } = s;
-        payload
+    public fun unpack_copy(c: OnlyCopy): u64 {
+        let OnlyCopy { x } = c;
+        x
     }
 
     #[test]
-    fun test_abilities() {
-        // Hot potato: minted and consumed in the same function — the
-        // linearity invariant enforces this.
-        let token = mint_token(7);
-        let op = consume_token(token);
-        assert!(op == 7, 0);
+    fun test_only_drop() {
+        let d = OnlyDrop { x: 11 };
+        assert!(d.x == 11, 0);
+    }
 
-        // Copy + drop: a single binding produces several Move VM copies.
-        let d = Datum { x: 42 };
-        let d2 = d; // copy
-        assert!(d.x == 42, 0);
-        assert!(d2.x == 42, 0);
+    #[test]
+    fun test_only_copy() {
+        let a = OnlyCopy { x: 22 };
+        let b = a;
+        let sum = unpack_copy(a) + unpack_copy(b);
+        assert!(sum == 44, 0);
+    }
 
-        // Store-only: explicit destructure required.
-        let s = StorageItem { payload: 99 };
-        let payload = destroy_storage_item(s);
-        assert!(payload == 99, 0);
+    #[test]
+    fun test_hot_potato() {
+        let potato = make_potato(33);
+        let value = consume(potato);
+        assert!(value == 33, 0);
     }
 }

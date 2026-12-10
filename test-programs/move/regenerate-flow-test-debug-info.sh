@@ -19,8 +19,9 @@
 # recorded path does not exist, so the fixture resolves on any checkout.
 #
 # The module is built on its own, in test mode (`#[test]` functions carry the
-# PCs the traces step through), because the other modules in the package are
-# Aptos-shaped and do not compile under the Sui toolchain.
+# PCs the traces step through). The package's other modules are the
+# construct-coverage fixtures, whose traces and debug info
+# capture-construct-traces.sh maintains.
 #
 # Usage (inside the dev shell, which provides `sui` and `python3`):
 #

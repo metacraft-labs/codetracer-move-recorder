@@ -1,28 +1,14 @@
-/// Sui `sui::event::emit` fixture for the Move recorder.
+/// Sui `event::emit` of a `copy, drop` event struct.
 ///
-/// Pins the recorder's typed `MoveEvent` io_event surface area: a call
-/// to `sui::event::emit(MyEvent { ... })` must appear as a structured
-/// `EventLogKind::TraceLogEvent` carrying the typed event payload in
-/// the metadata + content fields, so downstream consumers can recover
-/// (struct name, field map) without re-parsing the printed form.
+/// Strict pin: `tests/test_construct_coverage.rs::test_event_emit_test_via_ct_print_full`.
 module flow_test::event_emit_test {
     use sui::event;
 
-    /// A simple event struct with `copy + drop` abilities so it can
-    /// flow through `event::emit` without a `key` ability.
-    public struct MyEvent has copy, drop {
-        sender: address,
-        amount: u64,
-    }
-
-    /// Build and emit a `MyEvent { sender: 0xCAFE, amount: 1000 }`.
-    fun fire() {
-        let ev = MyEvent { sender: @0xCAFE, amount: 1000 };
-        event::emit(ev);
-    }
+    public struct MyEvent has copy, drop { sender: address, amount: u64 }
 
     #[test]
     fun test_event_emit() {
-        fire();
+        let ctx = tx_context::dummy();
+        event::emit(MyEvent { sender: tx_context::sender(&ctx), amount: 1000 });
     }
 }
