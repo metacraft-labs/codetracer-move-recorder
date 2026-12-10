@@ -1,6 +1,7 @@
 /// Integer widths `u8` .. `u256`, each with a value above the range of the
 /// next smaller width and each observed by an `assert!` or returned, so
-/// the compiler keeps it.
+/// the compiler keeps it; and two `u64`s either side of i64::MAX, where a
+/// recorded integer stops being an `Int`.
 ///
 /// Strict pin: `tests/test_construct_coverage.rs::test_wide_integer_test_via_ct_print_full`.
 module flow_test::wide_integer_test {
@@ -8,8 +9,13 @@ module flow_test::wide_integer_test {
         (a as u256) + (b as u256) + (c as u256) + (d as u256) + (e as u256) + f
     }
 
+    public fun u64_boundary(fits: u64, beyond: u64): bool {
+        fits < beyond
+    }
+
     #[test]
     fun test_wide_integer() {
+        assert!(u64_boundary(9_223_372_036_854_775_807, 9_223_372_036_854_775_808), 0);
         let a: u8 = 200;
         let b: u16 = 40_000;
         let c: u32 = 3_000_000_000;

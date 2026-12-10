@@ -1239,8 +1239,17 @@ fn test_wide_integer_test_via_ct_print_full() {
     assert_balanced(&doc);
     assert_eq!(
         function_table(&doc),
-        ["<toplevel>", "test_wide_integer", "widths"]
+        ["<toplevel>", "test_wide_integer", "u64_boundary", "widths"]
     );
+    // A u64 is an `Int` up to i64::MAX and a `BigInt` from 2^63 on.
+    let boundary = calls_of(&doc, "u64_boundary")[0];
+    let fits = arg(boundary, "fits");
+    assert_eq!(type_name(&doc, &fits["type_id"]), "u64");
+    assert_int(fits, i64::MAX);
+    let beyond = arg(boundary, "beyond");
+    assert_eq!(type_name(&doc, &beyond["type_id"]), "u64");
+    assert_eq!(bigint_decimal(beyond), "9223372036854775808");
+    assert_bool(return_of(&doc, boundary), true);
     let widths = calls_of(&doc, "widths")[0];
     let expect_int = [
         ("a", "u8", 200i64),
