@@ -2379,9 +2379,9 @@ fn test_boolean_and_integers_u128_overflow_uses_bigint() {
 /// across all three call_exit events because the converter ensures
 /// per-struct-name TypeIds are registered lazily once.
 #[test]
-fn test_resources_via_ct_print_full() {
+fn test_resources_test_via_ct_print_full() {
     let (doc, _) = record_and_dump_full_with_source(
-        "test_resources_via_ct_print_full",
+        "test_resources_test_via_ct_print_full",
         "test_resources",
         aptos_construct_source("resources_test"),
     );
