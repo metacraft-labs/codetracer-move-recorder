@@ -469,3 +469,62 @@ fn test_write_bundle_records_canonical_move_source_path_as_program() {
         "metadata.program should store canonical .move path for Ctrl+R re-recording"
     );
 }
+
+// ---- A frame's visibility surfaces as a MoveCallVisibility event ----
+
+/// Hand-written NDJSON, not a recording: Sui's trace format (1.82.3)
+/// gives frames no visibility, so no captured trace exercises this path.
+/// A frame that does carry one is announced by a `MoveCallVisibility`
+/// event naming it, just before its call; a frame without one is not.
+#[test]
+fn test_frame_visibility_surfaces_as_move_call_visibility_event() {
+    let frame = |id: u64, name: &str, module: &str, visibility: &str| {
+        let visibility = if visibility.is_empty() {
+            String::new()
+        } else {
+            format!(r#","visibility":"{visibility}""#)
+        };
+        format!(
+            r#"{{"OpenFrame":{{"frame":{{"frame_id":{id},"function_name":"{name}","module":{{"address":"0x0","name":"{module}"}},"type_instantiation":[],"parameters":[],"return_types":[],"locals_types":[],"is_native":false{visibility}}},"gas_left":1000}}}}"#
+        )
+    };
+    let close =
+        |id: u64| format!(r#"{{"CloseFrame":{{"frame_id":{id},"return_":[],"gas_left":1000}}}}"#);
+    let ndjson = [
+        r#"{"version":3}"#.to_string(),
+        frame(1, "query", "auth", ""),
+        frame(2, "reveal", "secrets", "friend"),
+        close(2),
+        frame(3, "helper", "pkg_lib", "package"),
+        close(3),
+        close(1),
+    ]
+    .join("\n");
+    let events = run_converter_events(&ndjson, &SourceMapResolver::empty(), "auth.move");
+
+    // (event content, name of the function whose call follows it)
+    let mut names: Vec<String> = Vec::new();
+    let mut tagged: Vec<(String, String)> = Vec::new();
+    let mut pending: Option<String> = None;
+    for event in &events {
+        match event {
+            TraceLowLevelEvent::Function(f) => names.push(f.name.clone()),
+            TraceLowLevelEvent::Event(e) if e.metadata == "MoveCallVisibility" => {
+                pending = Some(e.content.clone());
+            }
+            TraceLowLevelEvent::Call(c) => {
+                if let Some(visibility) = pending.take() {
+                    tagged.push((visibility, names[c.function_id.0].clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        tagged,
+        [
+            ("friend".to_string(), "secrets::reveal".to_string()),
+            ("package".to_string(), "pkg_lib::helper".to_string()),
+        ]
+    );
+}
