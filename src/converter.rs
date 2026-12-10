@@ -566,7 +566,7 @@ fn convert_events(
                 // so downstream consumers can recover the typed payload
                 // (struct name, field map) without re-parsing the
                 // printed form.  See
-                // `tests/test_full_coverage.rs::test_event_emit_test_via_ct_print_full`
+                // `tests/test_construct_coverage.rs::test_event_emit_test_via_ct_print_full`
                 // for the strict shape pin.
                 if let Some(param) = event_emit_payload(chain, frame) {
                     let payload_text = render_move_event_payload(param.inner_value());
@@ -583,11 +583,10 @@ fn convert_events(
                 // Sui one-time `init` entry, etc.) as a structured
                 // `MoveCallVisibility` `TraceLogEvent` immediately
                 // preceding the `call_entry`.  Sui's real v3 trace
-                // format does not emit visibility today, so this fires
-                // only for synthetic NDJSON that carries a non-empty
-                // `frame.visibility`.  Pinned by:
-                //   * `tests/test_full_coverage.rs::test_public_package_test_via_ct_print_full`
-                //   * `tests/test_full_coverage.rs::test_module_init_test_via_ct_print_full`
+                // format does not emit visibility (sui 1.82.3), so this
+                // fires only for NDJSON that carries a non-empty
+                // `frame.visibility`; no recording in this repository
+                // does.
                 if let Some(visibility) = frame.visibility.as_deref()
                     && !visibility.is_empty()
                 {
@@ -1101,7 +1100,7 @@ impl TypeIds {
     /// pre-2026-05 behaviour); when present, we register under the
     /// canonical `name<arg0,arg1,...>` form using each arg's `name`
     /// extracted from the trace JSON (e.g. `TypedCoin<USD>`).  See
-    /// `tests/test_full_coverage.rs::test_phantom_types_test_via_ct_print_full`.
+    /// `tests/test_construct_coverage.rs::test_phantom_types_test_via_ct_print_full`.
     fn ensure_parameterised_struct(
         &mut self,
         writer: &mut dyn TraceWriter,
