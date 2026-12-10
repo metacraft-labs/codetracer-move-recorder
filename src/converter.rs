@@ -1552,7 +1552,8 @@ pub fn convert_trace_value(
     match value {
         TraceValue::RuntimeValue { value } => convert_move_value(value, type_ids, writer),
         TraceValue::ImmRef { location, snapshot } => {
-            let dereferenced = convert_move_value(snapshot, type_ids, writer);
+            let dereferenced =
+                convert_move_value(referenced_value(location, snapshot), type_ids, writer);
             ValueRecord::Reference {
                 dereferenced: Box::new(dereferenced),
                 address: synthetic_ref_address(location),
@@ -1561,7 +1562,8 @@ pub fn convert_trace_value(
             }
         }
         TraceValue::MutRef { location, snapshot } => {
-            let dereferenced = convert_move_value(snapshot, type_ids, writer);
+            let dereferenced =
+                convert_move_value(referenced_value(location, snapshot), type_ids, writer);
             ValueRecord::Reference {
                 dereferenced: Box::new(dereferenced),
                 address: synthetic_ref_address(location),
@@ -1570,6 +1572,35 @@ pub fn convert_trace_value(
             }
         }
     }
+}
+
+/// The value a reference points at.  A reference's `snapshot` is the value
+/// of the location its path is rooted in (a whole local or global), and
+/// each `Indexed` step of the path selects a field of a struct or variant,
+/// or an element of a vector: `option::borrow(&opt)` returns a reference
+/// whose location is `Indexed(Indexed(Local(f, i), 0), 0)` (field `vec`,
+/// element 0) and whose snapshot is the whole `Option`.  A path that does
+/// not fit the snapshot yields the snapshot itself.
+fn referenced_value<'a>(
+    location: &Location,
+    snapshot: &'a SerializableMoveValue,
+) -> &'a SerializableMoveValue {
+    fn select<'a>(
+        location: &Location,
+        snapshot: &'a SerializableMoveValue,
+    ) -> Option<&'a SerializableMoveValue> {
+        let Location::Indexed(parent, index) = location else {
+            return Some(snapshot);
+        };
+        let index = usize::try_from(*index).ok()?;
+        match select(parent, snapshot)? {
+            SerializableMoveValue::Struct { value } => value.fields.get(index).map(|(_, v)| v),
+            SerializableMoveValue::Variant(variant) => variant.fields.get(index).map(|(_, v)| v),
+            SerializableMoveValue::Vector { elements } => elements.get(index),
+            _ => None,
+        }
+    }
+    select(location, snapshot).unwrap_or(snapshot)
 }
 
 /// Resolve a local-slot index to a human-readable name for the
