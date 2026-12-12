@@ -296,6 +296,79 @@ fn steps_carry_the_debug_info_column() {
     );
 }
 
+/// Every step of the bundle written to `out`, as (file name, line, column),
+/// read back through the Nim reader.  Callers hold `NIM_TEST_LOCK`.
+fn recorded_steps(out: &Path) -> Vec<(String, u64, u64)> {
+    let ct = std::fs::read_dir(out)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .expect("a .ct container");
+    let reader = NimTraceReaderHandle::open(ct.to_str().unwrap()).expect("bundle opens");
+    assert!(reader.has_column_aware_steps());
+    let paths: Vec<PathBuf> = (0..reader.path_count())
+        .map(|id| PathBuf::from(reader.path(id).unwrap()))
+        .collect();
+    let n = reader.step_count();
+    let (mut path_ids, mut lines, mut columns) = (
+        vec![0; n as usize],
+        vec![0; n as usize],
+        vec![0; n as usize],
+    );
+    reader
+        .step_locations_with_columns(0, n, &mut path_ids, &mut lines, &mut columns)
+        .unwrap();
+    (0..n as usize)
+        .map(|i| {
+            let name = paths[path_ids[i] as usize]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            (name, lines[i], columns[i])
+        })
+        .collect()
+}
+
+#[test]
+fn the_trace_starts_in_the_entry_functions_file_at_its_line_and_column() {
+    // The bundle is recorded for `pricing.move`, but the trace enters
+    // `shop::buy`, whose first instruction is in `shop.move`.
+    let dir = tempfile::tempdir().unwrap();
+    let shop_move = write_package(dir.path());
+    let pricing_move = shop_move.with_file_name("pricing.move");
+    let out = dir.path().join("ct-out");
+    let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    converter::convert_trace_with_options(
+        SHOP_TRACE.join("\n").as_bytes(),
+        &SourceMapResolver::empty(),
+        &pricing_move,
+        &out,
+        ConverterOptions::default().for_ct_record_flow(),
+    )
+    .expect("conversion succeeds");
+    let steps = recorded_steps(&out);
+
+    // The first step is that instruction's position: the entry function's
+    // file, at the line and column its debug info gives.
+    let (line, column) = line_col(SHOP, at(SHOP, "let cost"));
+    assert_eq!(
+        steps.first(),
+        Some(&("shop.move".to_string(), line as u64, column as u64)),
+        "{steps:?}"
+    );
+    // That step stands for the instruction, which adds no second step.
+    assert_eq!(
+        steps.iter().filter(|s| s.0 == "shop.move").count(),
+        1,
+        "{steps:?}"
+    );
+    // CONTROL: a start written at column 1 or on the recorded file is
+    // distinguishable from the expected position.
+    assert_ne!(column, 1);
+    assert_ne!(pricing_move, shop_move);
+}
+
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
