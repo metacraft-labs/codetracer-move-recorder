@@ -1,0 +1,1296 @@
+GATE LOG 2 - metacraft-labs/codetracer-move-recorder
+integrator for lander cloud-land-5, batch b-codetracer-move-recorder-1 (landing/integrator/batch/b-codetracer-move-recorder-1.list)
+gate started: 2026-12-12T08:33:27Z
+
+=== INPUTS AND MERGE
+git rev-parse HEAD at gate start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd
+git rev-parse HEAD^{tree}:        953747fd20df9927c7b16ce8aa3960d9f679e552
+branch: claude/land-codetracer-move-recorder-2
+base: agents @ d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c (origin/agents at fetch time: d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c)
+input 1: claude/move-trace-entry-frame-fix-ca2ao2 @ 400bcc1897c2f4e3dc82c1021b4bcb2034532952 (reviewed head; origin tip at fetch: 400bcc1897c2f4e3dc82c1021b4bcb2034532952)
+  git merge-base --is-ancestor 400bcc18 origin/claude/move-trace-entry-frame-fix-ca2ao2 -> exit 0
+  git merge --no-ff --no-edit 400bcc1897c2f4e3dc82c1021b4bcb2034532952 -> exit 0, no conflicts ('ort')
+  -> merge commit 8db2b8fb6f76b9e287d1cb770b101b482076c1bd, parents: d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 400bcc1897c2f4e3dc82c1021b4bcb2034532952
+merge diff vs base (git diff --stat d31ec303 HEAD):
+   src/converter.rs              | 75 ++++++++++++++++++++++++++++++-------------
+   tests/test_move_debug_info.rs | 73 +++++++++++++++++++++++++++++++++++++++++
+   tests/test_sui_replay_dir.rs  |  7 ++--
+   3 files changed, 129 insertions(+), 26 deletions(-)
+
+=== GATE DEFINITION (what this repository declares as its landing gate)
+AGENTS.md / CLAUDE.md: none in the repository (searched the whole tree at the merge commit).
+Justfile:
+  lint  = cargo fmt --check ; cargo clippy --locked --all-targets -- -D warnings ;
+          bash tests/verify-cli-convention-no-silent-skip.sh ; bash tests/verify-package-no-vacuous-pass.sh
+  test  = (dep) build-ct-print [cd ../codetracer-trace-format-nim && nimble buildCtPrint] ;
+          cargo test --locked ; bash tests/verify-cli-convention-no-silent-skip.sh
+  verify-packaging-sources = verify-homebrew verify-nix verify-aur verify-scoop verify-chocolatey
+  build = cargo build --locked
+.pre-commit-config.yaml (stage pre-commit; no pre-push hooks are configured):
+  check-added-large-files --maxkb=1024 (pre-commit/pre-commit-hooks v6.0.0)
+  ban-added-ct-recordings (metacraft-labs/devops-modules 6ba34072850f7348e1669a6daf8a0acb79669434)
+CI .github/workflows/ci.yml job lint-and-test, per matrix leg:
+  "Build Nim trace writer library (sibling artifact)" ; "Lint" = just lint ;
+  "Verify packaging sources" = just verify-packaging-sources ; "Test" = just test
+
+Steps this gate defines and runs on the merged tree (each one as the unprivileged user):
+  1. ci.yml 'Build Nim trace writer library (sibling artifact)' (its exact commands)
+  2. just lint
+  3. just verify-packaging-sources
+  4. just test
+  5. just build
+  6. pre-commit hooks of .pre-commit-config.yaml, run with the merge result STAGED on the base (F2)
+  7. F2 direct checks of the added and changed paths (supplementary: size <= 1024 KB, no *.ct)
+A recipe that fails is followed by each of its lines run on its own (labelled "alone"), so a
+check that `just` never reached after an earlier failure still gets a result.
+
+=== CI MATRIX LEGS (F1): every leg the workflows define, run or NOT RUN
+ci.yml lint-and-test [self-hosted, linux, x64]   : RUN here as its local equivalent (x86_64-linux container,
+                                                   the repo's own flake dev shell, deviations listed below)
+ci.yml lint-and-test [self-hosted, linux, arm64] : NOT RUN - no arm64 host in this container
+ci.yml lint-and-test [self-hosted, macos, arm64] : NOT RUN - no macOS host in this container
+ci-reprobuild.yml reprobuild linux-x64           : NOT RUN - needs the `repro` CLI from setup-dev-env's
+                                                   reprobuild flavour (private metacraft repos, Attic cache);
+                                                   not available here
+ci-reprobuild.yml reprobuild linux-arm64         : NOT RUN - no arm64 host; needs `repro`
+ci-reprobuild.yml reprobuild macos-arm64         : NOT RUN - no macOS host; needs `repro`
+ci-reprobuild.yml reprobuild windows-x64         : NOT RUN - no Windows host; needs `repro`
+ci-reprobuild.yml reprobuild windows-arm64       : NOT RUN - no Windows host; needs `repro`
+cross-repo-tests.yml wdio-integration [self-hosted, nixos] : NOT RUN - builds codetracer (ct, db-backend) and the
+                                                   VS Code extension and runs WDIO Move smoke/deep tests under
+                                                   xvfb; needs siblings at the private workspace-lock revisions and
+                                                   hours of nix builds; not available in this container
+publish-aur.yml push-aur [self-hosted, nixos]    : NOT RUN - release workflow (tags v*, dispatch), not a landing gate
+publish-chocolatey.yml build-and-publish [self-hosted, Windows, X64] : NOT RUN - release workflow (tags v*)
+publish-deb.yml build-and-publish-deb [linux x64 | arm64 by input]   : NOT RUN - release workflow (tags v*)
+publish-homebrew.yml refresh-formula [self-hosted, nixos]            : NOT RUN - release workflow (tags v*)
+publish-rpm.yml build-and-publish-rpm [linux x64 | arm64 by input]   : NOT RUN - release workflow (tags v*)
+publish-scoop.yml refresh-manifest [self-hosted, nixos]              : NOT RUN - release workflow (tags v*)
+
+=== ENVIRONMENT
+- Every gate step runs as the UNPRIVILEGED user 'gate' (useradd -m; uid 30033), never as root. The worktree and the
+  sibling checkouts were chowned to it. Each step: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate
+  SHELL=/bin/bash TERM=dumb bash -lc '<source /opt/gate/gate-env.sh; cd <worktree>; <command>>' (a LOGIN shell; a missing
+  tool fails the step). /opt/gate/gate-env.sh exports the session's HTTPS proxy, a readable copy of its CA bundle and its
+  git url rewrites, and sources 'nix print-dev-env' of THIS repository's flake (devShells.x86_64-linux.default), rooted at
+  /root/devshell/profile -> /nix/store/kipzcbraci7sx3xl83yfyspicv8vx9wy-nix-shell-env.
+- Toolchain = the repository's own dev shell: nixpkgs nixos-26.05 b25309931cfda5f0b8805f462a29897eeae50168 (through
+  mcl-blockchain ced7e0aaeef2208fe2f9866b3a0e4e55b2c8d41c). Everything was substituted from cache.nixos.org except the three
+  derivations built here: zstd-dev-prefix (symlinkJoin), nix-shell-env, and sui-1.82.3 (deviation 2).
+- Siblings (Cargo path deps / ct-print / Nim deps) cloned at the revisions this repository's committed repro.lock pins, which
+  is where CI's sibling clone actions resolve them from (commit 5fcc864):
+    ../codetracer-trace-format @ 2f01e602e70f69a04675293f3fa0d5bad9f196a1
+    ../codetracer-trace-format-nim @ 3e50ca3f2bf6316e8f764952a84078cf59b11023
+    ../nim-stew @ f7bb6bb918081ef8326e98dd3a97b2b86bbf3d88
+    ../nim-results @ 6f4e4b08901645f41eae7730b29b8c1137365eb0
+- nix-daemon was started in the container (no systemd here) so the unprivileged user can run nix-instantiate (verify-nix,
+  verify-package-no-vacuous-pass), as on the CI runners' multi-user Nix.
+- The container's CARGO_BUILD_JOBS=2 / CARGO_INCREMENTAL=0 / CARGO_PROFILE_{DEV,TEST}_DEBUG=0 are NOT passed to the steps
+  (env -i): cargo runs with its defaults, as on CI.
+- DEVIATION 1 (flake inputs): each github: input of flake.lock was re-pointed to git+https at the SAME locked rev with
+  --override-input (221 overrides, --no-write-lock-file), because this container's proxy refuses github: tarballs (HTTP 403).
+  flake.lock and flake.nix are unchanged.
+- DEVIATION 2 (sui): on x86_64-linux mcl-blockchain builds sui 1.82.3 from source (crane), from a fetchFromGitHub archive
+  tarball that this proxy refuses (HTTP 403 for github.com/MystenLabs/sui/archive/mainnet-v1.82.3.tar.gz and codeload),
+  and the build is hours on 4 vCPU. mcl-blockchain was therefore re-pointed (path:) to a copy of the SAME pinned rev
+  ced7e0aa with the two-line change below, which selects mcl-blockchain's own packages/sui/prebuilt.nix (MystenLabs' release
+  binary of the same tag, already used there for aarch64-linux and macOS) for x86_64-linux too. The installed binary reports
+  'sui 1.82.3-bf4073918ed3' (a release build, the form tests/test_sui_integration.rs names) instead of the source build's
+  '1.82.3-mainnet-v1.82.3'. Same version; the CI linux-x64 leg's from-source sui is NOT reproduced here.
+    | diff -ru /root/nbd-ced7e0aa-orig/packages/all-packages.nix /root/nbd-ced7e0aa-sui-prebuilt/packages/all-packages.nix
+    | --- /root/nbd-ced7e0aa-orig/packages/all-packages.nix	2026-11-12 20:32:26.000000000 +0000
+    | +++ /root/nbd-ced7e0aa-sui-prebuilt/packages/all-packages.nix	2026-12-12 08:26:08.125449737 +0000
+    | @@ -213,7 +213,7 @@
+    |          # build does not fit a CI guest's disk, so the official release binary
+    |          # of the same version is used, as on macOS. See ./sui/prebuilt.nix.
+    |          sui =
+    | -          if hostPlatform.isAarch64 then
+    | +          if hostPlatform.isAarch64 || (hostPlatform.isx86_64 && hostPlatform.isLinux) then
+    |              callPackage ./sui/prebuilt.nix { }
+    |            else
+    |              callPackage ./sui/default.nix args-crane;
+    | diff -ru /root/nbd-ced7e0aa-orig/packages/sui/prebuilt.nix /root/nbd-ced7e0aa-sui-prebuilt/packages/sui/prebuilt.nix
+    | --- /root/nbd-ced7e0aa-orig/packages/sui/prebuilt.nix	2026-11-12 20:32:26.000000000 +0000
+    | +++ /root/nbd-ced7e0aa-sui-prebuilt/packages/sui/prebuilt.nix	2026-12-12 08:26:08.125981877 +0000
+    | @@ -40,6 +40,10 @@
+    |        arch = "macos-x86_64";
+    |        hash = "sha256-6hdFYNOmqZ04jwYhkEXRHbfquoKH+bhA3AFq92Y1+sU=";
+    |      };
+    | +    x86_64-linux = {
+    | +      arch = "ubuntu-x86_64";
+    | +      hash = "sha256-1hbWPZAwmSbPf1RGM8jdQTL3Yv27pVWjXEhCz6QSk3k=";
+    | +    };
+    |      aarch64-linux = {
+    |        arch = "ubuntu-aarch64";
+    |        hash = "sha256-GUamLVebHB/ocl1MXCKz117gMSqXzMcm5U3sj5ZrwOY=";
+
+=== TOOL VERSIONS (recorded as the gate user inside the dev shell)
+  whoami: gate (uid 30033)
+  uname: Linux 6.18.44-fc-v1607 x86_64
+  nproc: 4
+  mem total GiB: 15
+  cargo            /nix/store/6gk1dh97m5n50scj3yh0ckn62x605pr9-cargo-1.95.0/bin/cargo
+  rustc            /nix/store/gwm6hsfi1iqxr6glckmrycpwm3sfcbs4-rustc-wrapper-1.95.0/bin/rustc
+  cargo-clippy     /nix/store/9rf0618x2y7df6v0mb65dpdc8yidjq6z-clippy-1.95.0/bin/cargo-clippy
+  rustfmt          /nix/store/m9269mafbr5jp0xskbqs63afslq1mqi2-rustfmt-1.95.0/bin/rustfmt
+  nim              /nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/bin/nim
+  nimble           /nix/store/gxzngx6wdp98a6ndzncfsip5ql94vb4k-nimble-0.20.1/bin/nimble
+  just             /nix/store/lccvn99vpz9xz6c9faamsqas3kb2r78h-just-1.51.0/bin/just
+  sui              /nix/store/zvsfljlbjg0bpxbgy4skkc164f1xy08y-sui-1.82.3/bin/sui
+  python3          /nix/store/9r02ykx9y35lf4gk6gc30gnag1y8ncp7-python3-3.13.15/bin/python3
+  ruby             /nix/store/ckz7pfl97lsfsndxw4phzk6281y4m4rs-ruby-3.4.9/bin/ruby
+  git              /nix/store/q9wb526c4vn8mz2sh24hpfxha83vqbsf-git-2.54.0/bin/git
+  zstd             /nix/store/m65jx29i0xqgzxl890drxrn8sj97v2yr-zstd-1.5.7-bin/bin/zstd
+  capnp            /nix/store/f18v208sxbhmj95faihf919dib2vhywd-capnproto-1.4.0/bin/capnp
+  pkg-config       /nix/store/pc08q4ikl78wsnr8xqb5hgyw2fxz2v2v-pkg-config-wrapper-0.29.2/bin/pkg-config
+  gcc              /nix/store/79mr0jw3qccq7hhf1hh62knxd88dwazc-gcc-wrapper-15.3.0/bin/gcc
+  cc               /nix/store/79mr0jw3qccq7hhf1hh62knxd88dwazc-gcc-wrapper-15.3.0/bin/cc
+  nix-instantiate  /nix/var/nix/profiles/default/bin/nix-instantiate
+  --- versions
+  cargo 1.95.0 (f2d3ce0bd 2026-03-21)
+  rustc 1.95.0 (59807616e 2026-04-14) (built from a source tarball)
+  clippy 0.1.95
+  rustfmt 1.9.0
+  Nim Compiler Version 2.2.4 [Linux: amd64]
+  nimble v0.20.1 compiled at 1980-01-01 00:00:00
+  just 1.51.0
+  sui 1.82.3-bf4073918ed3
+  Python 3.13.15
+  ruby 3.4.9 (2026-03-11 revision 76cca827ab) +PRISM [x86_64-linux]
+  git version 2.54.0
+  *** Zstandard CLI (64-bit) v1.5.7, by Yann Collet ***
+  Cap'n Proto version 1.4.0
+  gcc (GCC) 15.3.0
+  nix-instantiate (Nix) 2.34.6
+  CARGO_HOME=/home/gate/.cache/codetracer-move-recorder/cargo-home
+  ZSTD_DEV_PREFIX=/nix/store/rsgvff0qqmjfwsf8rln61ffz0zkdz49c-zstd-dev-prefix
+
+=== STEP OUTPUT (merged tree)
+
+==================================================================
+STEP: ci.yml 'Build Nim trace writer library (sibling artifact)'
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 2400s
+  cmd:     export CODETRACER_NIM_LIB_DIR=/home/user/codetracer-trace-format-nim; cd ../codetracer-trace-format-nim && bash -c '
+set -euo pipefail
+nimble install -y stew results
+nim c --app:staticlib --mm:arc --noMain -d:release -p:src -o:libcodetracer_trace_writer.a src/codetracer_trace_writer_ffi.nim
+nim c -d:release --mm:arc -p:src -o:ct-print src/codetracer_ct_print.nim
+'
+  start:   2026-12-12T08:33:29Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+    Prompt: No local packages.json found, download it from internet? -> [forced yes]
+Downloading Official package list
+    Success Package list downloaded.
+Downloading https://github.com/status-im/nim-stew using git
+    Warning Error getting official releases from github
+Downloading https://github.com/arnetheduck/nim-results using git
+     Info:  Ignoring results:0.4.0 because out of range >= 0.5.0
+Downloading https://github.com/status-im/nim-unittest2 using git
+     Info:  Ignoring unittest2:0.2.6 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.5 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.4 because out of range >= 0.3.0
+Downloading https://github.com/arnetheduck/nim-results using git
+Downloading https://github.com/arnetheduck/nim-results using git
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/config.nims' [Conf]
+...............................................................................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+....................
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+...
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+...........
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/compact_profile.nim(17, 27) Warning: imported and not used: 'container' [UnusedImport]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim(90, 12) Warning: the C ABI library should be built with --threads:off: under --threads:on every host thread gets its own Nim heap, and a writer used on a worker thread that exits is later freed into a dead heap (a crash). See codetracer_trace_writer_ffi_runtime.c. [User]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim(156, 3) Warning: implicit conversion to 'cstring' from a non-const location: 
+## How this library was compiled, as `key:value` pairs joined by `;` —
+## for a host library built by `build_ffi.nims`,
+## `app:staticlib;threads:off;mm:arc;release:on;processLock:on`.
+## 
+## The C ABI's thread safety is a property of the BUILD, not of the source:
+## the same source compiled `--threads:on` gives every host thread its own
+## heap and crashes on a cross-thread free. A consumer that builds or
+## receives the archive some other way can ask it instead of trusting the
+## command line that produced it. The string is static and never fails.
+ffiBuildConfig; this will become a compile time error in the future [CStringConv]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim(577, 6) Hint: 'toEventLogKind' is declared but not used [XDeclaredButNotUsed]
+CC: pebffvat_fgngr
+CC: pbqrgenpre_genpr_jevgre_ssv_ehagvzr
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sexceptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sctypes.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdigitsutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sassertions.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sobjectdollar.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sdollars.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@stypedthreads.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@ssyncio.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem.nim
+CC: @m..@s..@s..@sgate@s.nimble@spkgs2@sresults-0.5.1-a9c011f74bc9ed5c91103917b9f382b12e82a9e7@sresults.nim
+CC: @mcodetracer_trace_types.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparseutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@smath.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@salgorithm.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sunicode.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sstrutils.nim
+CC: @mcodetracer_ctfs@ssha256.nim
+CC: @mcodetracer_ctfs@slive_page.nim
+CC: @mcodetracer_ctfs@stypes.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@shashes.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@scollections@stables.nim
+CC: @mcodetracer_ctfs@sbase40.nim
+CC: @mcodetracer_ctfs@sos_io.nim
+CC: @mcodetracer_ctfs@sblock_mapping.nim
+CC: @mcodetracer_ctfs@sinterning_set.nim
+CC: @mcodetracer_ctfs@schecked_io.nim
+CC: @mcodetracer_ctfs@scontainer.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@soserrors.nim
+CC: @mcodetracer_ctfs@scontainer_append.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@soptions.nim
+CC: @mcodetracer_trace_writer@svarint.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@stimes.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@ssysrand.nim
+CC: @mcodetracer_trace_writer@suuid_v7.nim
+CC: @mcodetracer_trace_writer@smeta_dat.nim
+CC: @mcodetracer_ctfs@sstreaming.nim
+CC: @mcodetracer_ctfs@sfixed_record_table.nim
+CC: @mcodetracer_ctfs@smember_view.nim
+CC: @mcodetracer_ctfs@svariable_record_table.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@spathnorm.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@soscommon.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sospaths2.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sossymlinks.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sosfiles.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@senvvars.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@scmdline.nim
+CC: @mcodetracer_trace_writer@sentry_identity.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@scollections@ssets.nim
+CC: @mcodetracer_ctfs@scow_btree.nim
+CC: @mcodetracer_ctfs@sxxh64.nim
+CC: @mcodetracer_trace_writer@scorrmark_builder.nim
+CC: @mcodetracer_trace_writer@sinterning_table.nim
+CC: @mcodetracer_ctfs@szstd_bindings.nim
+CC: @mcodetracer_ctfs@schunk_cache.nim
+CC: @mcodetracer_trace_writer@srecord_chunk.nim
+CC: @mcodetracer_trace_writer@sstep_encoding.nim
+CC: @mcodetracer_trace_writer@sexec_stream.nim
+CC: @mcodetracer_trace_writer@scbor.nim
+CC: @mcodetracer_trace_writer@svalue_stream.nim
+CC: @mcodetracer_trace_writer@scall_stream.nim
+CC: @mcodetracer_trace_writer@sio_event_stream.nim
+CC: @mcodetracer_trace_writer@sspan_stream.nim
+CC: @mcodetracer_trace_writer@sglobal_line_index.nim
+CC: @mcodetracer_trace_writer@slinehits_builder.nim
+CC: @mcodetracer_ctfs@scompact.nim
+CC: @mcodetracer_trace_writer@sstep_map_builder.nim
+CC: @mcodetracer_trace_writer@smulti_stream_writer.nim
+CC: @mcodetracer_trace_writer@slinehits_reader.nim
+CC: @mcodetracer_trace_writer@sstreaming_value_encoder.nim
+CC: @mcodetracer_trace_writer@snew_trace_reader.nim
+CC: @mcodetracer_trace_writer@scompact_profile.nim
+CC: @mcodetracer_trace_writer_ffi.nim
+Hint:  [Link]
+Hint: mm: arc; threads: on; opt: speed; options: -d:release
+114281 lines; 24.639s; 273.934MiB peakmem; proj: /home/user/codetracer-trace-format-nim/src/codetracer_trace_writer_ffi.nim; out: /home/user/codetracer-trace-format-nim/libcodetracer_trace_writer.a [SuccessX]
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/config.nims' [Conf]
+....................................................................................................................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+....
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(64, 6) Hint: 'dataToJsonValue' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(26, 43) Warning: imported and not used: 'base64' [UnusedImport]
+CC: pebffvat_fgngr
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sexceptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdigitsutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sassertions.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdragonbox.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sformatfloat.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sobjectdollar.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sdollars.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@stypedthreads.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@ssyncio.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparseutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@smath.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@salgorithm.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sunicode.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sstrutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@soscommon.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sospaths2.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@soptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@stimes.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@senvvars.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@scmdline.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sos.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparseopt.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@shashes.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@scollections@stables.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sstreams.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@slexbase.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparsejson.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sjson.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sbase64.nim
+CC: @m..@s..@s..@sgate@s.nimble@spkgs2@sresults-0.5.1-a9c011f74bc9ed5c91103917b9f382b12e82a9e7@sresults.nim
+CC: @mcodetracer_ctfs@ssha256.nim
+CC: @mcodetracer_ctfs@slive_page.nim
+CC: @mcodetracer_ctfs@stypes.nim
+CC: @mcodetracer_ctfs@sbase40.nim
+CC: @mcodetracer_ctfs@sinterning_set.nim
+CC: @mcodetracer_ctfs@scontainer.nim
+CC: @mcodetracer_ctfs@smember_view.nim
+CC: @mcodetracer_ctfs@svariable_record_table.nim
+CC: @mcodetracer_trace_types.nim
+CC: @mcodetracer_trace_writer@svarint.nim
+CC: @mcodetracer_trace_writer@suuid_v7.nim
+CC: @mcodetracer_trace_writer@smeta_dat.nim
+CC: @mcodetracer_trace_writer@sentry_identity.nim
+CC: @mcodetracer_trace_writer@sinterning_table.nim
+CC: @mcodetracer_ctfs@szstd_bindings.nim
+CC: @mcodetracer_ctfs@schunk_cache.nim
+CC: @mcodetracer_trace_writer@srecord_chunk.nim
+CC: @mcodetracer_trace_writer@sstep_encoding.nim
+CC: @mcodetracer_trace_writer@sexec_stream.nim
+CC: @mcodetracer_trace_writer@scbor.nim
+CC: @mcodetracer_trace_writer@svalue_stream.nim
+CC: @mcodetracer_trace_writer@scall_stream.nim
+CC: @mcodetracer_trace_writer@sio_event_stream.nim
+CC: @mcodetracer_trace_writer@sglobal_line_index.nim
+CC: @mcodetracer_ctfs@scompact.nim
+CC: @mcodetracer_trace_writer@snew_trace_reader.nim
+CC: @mcodetracer_trace_writer@smeta_flags_json.nim
+CC: @mcodetracer_trace_writer@ssource_reload_json.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@scollections@ssets.nim
+CC: @mcodetracer_ctfs@scow_btree.nim
+CC: @mcodetracer_trace_writer@scorrmark_builder.nim
+CC: @mcodetracer_trace_writer@sspan_stream.nim
+CC: @mcodetracer_trace_writer@smulti_stream_writer.nim
+CC: @mcodetracer_trace_writer@sunsigned_json.nim
+CC: @mcodetracer_trace_writer@sstreamed_json.nim
+CC: @mcodetracer_trace_writer@sfull_document_json.nim
+CC: @mnative_decoder.nim
+CC: @mcodetracer_ct_print.nim
+Hint:  [Link]
+Hint: mm: arc; threads: on; opt: speed; options: -d:release
+115755 lines; 15.405s; 273.992MiB peakmem; proj: /home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim; out: /home/user/codetracer-trace-format-nim/ct-print [SuccessX]
+------------------------------------------------------------------
+END STEP: ci.yml 'Build Nim trace writer library (sibling artifact)'
+  end:      2026-12-12T08:34:27Z
+  exit:     0
+  duration: 58s
+
+==================================================================
+STEP: just lint
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 3600s
+  cmd:     export CODETRACER_NIM_LIB_DIR=/home/user/codetracer-trace-format-nim; just lint
+  start:   2026-12-12T08:34:27Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded autocfg v1.5.0
+  Downloaded anstream v1.0.0
+  Downloaded anstyle v1.0.14
+  Downloaded anstyle-query v1.1.5
+  Downloaded indenter v0.3.4
+  Downloaded ident_case v1.0.1
+  Downloaded time-core v0.1.8
+  Downloaded powerfmt v0.2.0
+  Downloaded dyn-clone v1.0.20
+  Downloaded utf8parse v0.2.2
+  Downloaded num-conv v0.2.1
+  Downloaded version_check v0.9.5
+  Downloaded cfg-if v1.0.4
+  Downloaded num-derive v0.4.2
+  Downloaded shlex v1.3.0
+  Downloaded zstd-safe v7.2.4
+  Downloaded time-macros v0.2.27
+  Downloaded find-msvc-tools v0.1.9
+  Downloaded unicode-ident v1.0.24
+  Downloaded zmij v1.0.21
+  Downloaded uuid v1.23.1
+  Downloaded serde v1.0.228
+  Downloaded zerocopy-derive v0.8.48
+  Downloaded hashbrown v0.12.3
+  Downloaded hashbrown v0.16.1
+  Downloaded typenum v1.20.1
+  Downloaded serde_json v1.0.149
+  Downloaded serde_with v3.18.0
+  Downloaded clap_builder v4.6.0
+  Downloaded time v0.3.47
+  Downloaded memchr v2.8.0
+  Downloaded zerocopy v0.8.48
+  Downloaded syn v2.0.117
+  Downloaded indexmap v2.13.0
+  Downloaded schemars v1.2.1
+  Downloaded schemars v0.9.0
+  Downloaded indexmap v1.9.3
+  Downloaded rustix v1.1.4
+  Downloaded darling_core v0.23.0
+  Downloaded cc v1.2.58
+  Downloaded serde_core v1.0.228
+  Downloaded schemars v0.8.22
+  Downloaded proc-macro2 v1.0.106
+  Downloaded num-traits v0.2.19
+  Downloaded clap v4.6.0
+  Downloaded chrono v0.4.44
+  Downloaded base64 v0.22.1
+  Downloaded tempfile v3.27.0
+  Downloaded half v2.7.1
+  Downloaded getrandom v0.4.2
+  Downloaded eyre v0.6.12
+  Downloaded darling v0.23.0
+  Downloaded ciborium v0.2.2
+  Downloaded cbor4ii v1.2.3
+  Downloaded bitflags v2.11.0
+  Downloaded serde_with_macros v3.18.0
+  Downloaded serde_derive v1.0.228
+  Downloaded once_cell v1.21.4
+  Downloaded zstd-sys v2.0.16+zstd.1.5.7
+  Downloaded iana-time-zone v0.1.65
+  Downloaded clap_derive v4.6.0
+  Downloaded libc v0.2.183
+  Downloaded digest v0.10.7
+  Downloaded schemars_derive v0.8.22
+  Downloaded pkg-config v0.3.32
+  Downloaded zstd v0.13.3
+  Downloaded walkdir v2.5.0
+  Downloaded sha2 v0.10.9
+  Downloaded serde_repr v0.1.20
+  Downloaded serde_derive_internals v0.29.1
+  Downloaded jobserver v0.1.34
+  Downloaded deranged v0.5.8
+  Downloaded same-file v1.0.6
+  Downloaded quote v1.0.45
+  Downloaded itoa v1.0.18
+  Downloaded crypto-common v0.1.7
+  Downloaded generic-array v0.14.7
+  Downloaded cpufeatures v0.2.17
+  Downloaded colorchoice v1.0.5
+  Downloaded ciborium-io v0.2.2
+  Downloaded is_terminal_polyfill v1.70.2
+  Downloaded clap_lex v1.1.0
+  Downloaded anstyle-parse v1.0.0
+  Downloaded strsim v0.11.1
+  Downloaded ref-cast-impl v1.0.25
+  Downloaded ref-cast v1.0.25
+  Downloaded hex v0.4.3
+  Downloaded errno v0.3.14
+  Downloaded block-buffer v0.10.4
+  Downloaded heck v0.5.0
+  Downloaded fastrand v2.3.0
+  Downloaded equivalent v1.0.2
+  Downloaded darling_macro v0.23.0
+  Downloaded ciborium-ll v0.2.2
+  Downloaded linux-raw-sys v0.12.1
+   Compiling proc-macro2 v1.0.106
+   Compiling quote v1.0.45
+   Compiling unicode-ident v1.0.24
+   Compiling libc v0.2.183
+   Compiling serde_core v1.0.228
+   Compiling shlex v1.3.0
+   Compiling find-msvc-tools v0.1.9
+    Checking cfg-if v1.0.4
+   Compiling pkg-config v0.3.32
+   Compiling strsim v0.11.1
+   Compiling syn v2.0.117
+   Compiling jobserver v0.1.34
+   Compiling serde v1.0.228
+   Compiling cc v1.2.58
+   Compiling version_check v0.9.5
+   Compiling ident_case v1.0.1
+   Compiling generic-array v0.14.7
+   Compiling getrandom v0.4.2
+   Compiling zmij v1.0.21
+   Compiling zerocopy v0.8.48
+   Compiling serde_json v1.0.149
+    Checking typenum v1.20.1
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+   Compiling autocfg v1.5.0
+   Compiling num-traits v0.2.19
+   Compiling darling_core v0.23.0
+   Compiling serde_derive_internals v0.29.1
+    Checking memchr v2.8.0
+   Compiling schemars v0.8.22
+    Checking itoa v1.0.18
+   Compiling serde_derive v1.0.228
+   Compiling zerocopy-derive v0.8.48
+   Compiling darling_macro v0.23.0
+   Compiling darling v0.23.0
+    Checking utf8parse v0.2.2
+    Checking anstyle-parse v1.0.0
+   Compiling serde_with_macros v3.18.0
+   Compiling schemars_derive v0.8.22
+   Compiling rustix v1.1.4
+    Checking colorchoice v1.0.5
+    Checking anstyle-query v1.1.5
+    Checking ciborium-io v0.2.2
+    Checking anstyle v1.0.14
+    Checking dyn-clone v1.0.20
+   Compiling zstd-safe v7.2.4
+    Checking is_terminal_polyfill v1.70.2
+    Checking anstream v1.0.0
+    Checking half v2.7.1
+    Checking serde_with v3.18.0
+    Checking ciborium-ll v0.2.2
+   Compiling serde_repr v0.1.20
+   Compiling num-derive v0.4.2
+    Checking block-buffer v0.10.4
+    Checking crypto-common v0.1.7
+    Checking uuid v1.23.1
+   Compiling eyre v0.6.12
+    Checking once_cell v1.21.4
+   Compiling heck v0.5.0
+    Checking base64 v0.22.1
+    Checking bitflags v2.11.0
+    Checking clap_lex v1.1.0
+    Checking linux-raw-sys v0.12.1
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+    Checking codetracer_trace_types v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_types)
+    Checking clap_builder v4.6.0
+   Compiling clap_derive v4.6.0
+    Checking digest v0.10.7
+    Checking ciborium v0.2.2
+    Checking cbor4ii v1.2.3
+    Checking cpufeatures v0.2.17
+    Checking indenter v0.3.4
+    Checking same-file v1.0.6
+    Checking fastrand v2.3.0
+    Checking walkdir v2.5.0
+    Checking tempfile v3.27.0
+    Checking sha2 v0.10.9
+    Checking zstd v0.13.3
+    Checking clap v4.6.0
+    Checking codetracer-move-recorder v0.1.0 (/home/user/codetracer-move-recorder)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 02s
+bash tests/verify-cli-convention-no-silent-skip.sh
+ok: '--format' absent from top-level --help
+ok: 'CODETRACER_FORMAT' absent from top-level --help
+ok: '--help' present in top-level --help
+ok: '--version' present in top-level --help
+ok: 'ct print' present in top-level --help
+ok: '--format' absent from record --help
+ok: 'CODETRACER_FORMAT' absent from record --help
+ok: '--out-dir' present in record --help
+ok: '--format' absent from replay --help
+ok: 'CODETRACER_FORMAT' absent from replay --help
+ok: '--out-dir' present in replay --help
+ok: '--format' absent from aptos-replay --help
+ok: 'CODETRACER_FORMAT' absent from aptos-replay --help
+ok: '--out-dir' present in aptos-replay --help
+ok: 'codetracer-move-recorder' present in --version output
+ok: CODETRACER_MOVE_RECORDER_OUT_DIR referenced in src/
+ok: CODETRACER_MOVE_RECORDER_DISABLED referenced in src/
+verify-cli-convention-no-silent-skip: all checks passed
+bash tests/verify-package-no-vacuous-pass.sh
+verify-package-no-vacuous-pass: all checks passed
+------------------------------------------------------------------
+END STEP: just lint
+  end:      2026-12-12T08:35:54Z
+  exit:     0
+  duration: 87s
+
+==================================================================
+STEP: just verify-packaging-sources
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 900s
+  cmd:     export CODETRACER_NIM_LIB_DIR=/home/user/codetracer-trace-format-nim; just verify-packaging-sources
+  start:   2026-12-12T08:35:54Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+just verify-package homebrew
+[verify] homebrew codetracer-move-recorder.rb OK
+just verify-package nix
+[verify] nix default.nix OK
+just verify-package aur
+[verify] aur PKGBUILD OK
+just verify-package scoop
+[verify] scoop codetracer-move-recorder.json OK
+just verify-package chocolatey
+[verify] chocolatey codetracer-move-recorder.nuspec OK
+------------------------------------------------------------------
+END STEP: just verify-packaging-sources
+  end:      2026-12-12T08:35:54Z
+  exit:     0
+  duration: 0s
+
+==================================================================
+STEP: just test
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 5400s
+  cmd:     export CODETRACER_NIM_LIB_DIR=/home/user/codetracer-trace-format-nim; just test
+  start:   2026-12-12T08:35:54Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+cd ../codetracer-trace-format-nim && nimble buildCtPrint
+    Warning Error getting official releases from github
+  Executing task buildCtPrint in /home/user/codetracer-trace-format-nim/codetracer_trace_format.nimble
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/config.nims' [Conf]
+....................................................................................................................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+....
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(64, 6) Hint: 'dataToJsonValue' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(26, 43) Warning: imported and not used: 'base64' [UnusedImport]
+Hint:  [Link]
+Hint: mm: arc; threads: on; opt: speed; options: -d:release
+115755 lines; 3.681s; 273.992MiB peakmem; proj: /home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim; out: /home/user/codetracer-trace-format-nim/ct-print [SuccessX]
+cargo test --locked
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling codetracer-move-recorder v0.1.0 (/home/user/codetracer-move-recorder)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 38.62s
+     Running unittests src/lib.rs (target/debug/deps/codetracer_move_recorder-e7c4cf3478aa7c38)
+
+running 10 tests
+test move_debug_info::tests::strip_scope_suffix_passes_through_clean_names ... ok
+test aptos_replay::tests::rest_base_follows_the_network_name ... ok
+test aptos_replay::tests::hex_decodes_with_and_without_prefix ... ok
+test move_debug_info::tests::strip_scope_suffix_drops_scope_unique_for_user_bindings ... ok
+test move_debug_info::tests::strip_scope_suffix_preserves_compiler_temps ... ok
+test move_types::tests::external_payloads_classify_as_ptb_structure ... ok
+test move_types::tests::u256_accepts_both_wire_forms ... ok
+test move_types::tests::u256_le_bytes_render_in_decimal ... ok
+test move_types::tests::signed_integers_parse_in_the_aptos_wire_form ... ok
+test move_types::tests::variants_parse_from_the_upstream_and_the_flat_shape ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/codetracer_move_recorder-83fb6c505090bf93)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_aptos.rs (target/debug/deps/test_aptos-851db38337a1d432)
+
+running 16 tests
+test test_aptos_merge_gas_and_trace_no_gas ... ok
+test test_aptos_merge_gas_and_trace ... ok
+test test_aptos_replay_config ... ok
+test test_aptos_rest_api_types_empty_array ... ok
+test test_aptos_rest_api_types ... ok
+test test_aptos_rest_api_types_invalid ... ok
+test test_historical_state_fetching ... ok
+test test_aptos_vs_sui_limitations ... ok
+test test_parse_gas_profile_json_invalid ... ok
+test test_parse_gas_profile_json ... ok
+test test_parse_gas_profile_json_minimal ... ok
+test test_parse_move_vm_trace_csv ... ok
+test test_parse_move_vm_trace_csv_empty_input ... ok
+test test_parse_move_vm_trace_csv_empty_lines ... ok
+test test_aptos_trace_to_codetracer_empty ... ok
+test test_aptos_trace_to_codetracer ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/test_aptos_csv_bundle.rs (target/debug/deps/test_aptos_csv_bundle-00c913e84e403d22)
+
+running 3 tests
+test a_function_name_containing_commas_is_split_at_the_last_comma ... ok
+test whitespace_around_the_csv_fields_is_trimmed ... ok
+test each_run_of_entries_in_one_function_is_one_call_with_one_step_per_entry ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/test_aptos_replay_dir.rs (target/debug/deps/test_aptos_replay_dir-deafd2df5d595aa6)
+
+running 15 tests
+test a_disassembly_of_another_module_is_refused ... ok
+test control_a_map_of_other_bytes_is_refused_and_the_module_stays_on_its_disassembly ... ok
+test control_a_text_the_map_was_not_made_for_is_refused ... ok
+test disassembly_parsing_counts_pcs_and_checks_the_markers ... ok
+test a_bound_source_map_positions_the_module_on_its_source ... ok
+test event_kind_is_a_structured_trace_event ... ok
+test control_the_stock_move_vm_trace_carries_no_values ... ok
+test every_entered_module_disassembly_loads ... ok
+test events_are_detected_once_each_through_the_aptos_event_store ... ok
+test the_chain_is_detected_from_the_trace ... ok
+test control_without_disassembly_the_whole_transaction_is_one_step ... ok
+test the_payload_frame_is_named_and_announced_as_the_payload ... ok
+test each_instruction_steps_on_its_disassembly_line ... ok
+test signed_integers_round_trip_with_their_types ... ok
+test typed_values_are_recorded_at_the_steps_that_produce_them ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.94s
+
+     Running tests/test_cli.rs (target/debug/deps/test_cli-4ff6fba147dde026)
+
+running 10 tests
+test record_nonexistent_file_fails ... ok
+test test_env_disabled_skips_recording ... ok
+test help_succeeds_and_mentions_name ... ok
+test test_help_mentions_ct_print ... ok
+test test_format_flag_rejected_by_clap ... ok
+test test_no_format_flag_in_help ... ok
+test version_succeeds_and_contains_version ... ok
+test record_creates_output_files ... ok
+test test_env_out_dir_used_when_flag_omitted ... ok
+test test_recorded_trace_via_ct_print_json ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running tests/test_column_aware.rs (target/debug/deps/test_column_aware-cdf9291d931cd370)
+
+running 3 tests
+test move_converter_enables_column_aware_steps_and_registers_line_lengths ... ok
+test aptos_adapter_enables_column_aware_steps_for_column_less_trace ... ok
+test move_recorder_surfaces_distinct_columns_for_multi_statement_line ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.39s
+
+     Running tests/test_comprehensive.rs (target/debug/deps/test_comprehensive-05ae44b7feb8f870)
+
+running 52 tests
+test test_data_load_effect ... ok
+test test_close_frame_with_null_return ... ok
+test test_branch_pattern ... ok
+test test_all_value_types_through_converter ... ok
+test test_deeply_nested_struct ... ok
+test test_effect_imm_ref_tracking ... ok
+test test_deeply_nested_struct_through_converter ... ok
+test test_effect_mut_ref_tracking ... ok
+test test_empty_return_values ... ok
+test test_effect_read_write_locals ... ok
+test test_effect_push_pop ... ok
+test test_empty_vector ... ok
+test test_execution_error_abort ... ok
+test test_external_effect ... ok
+test test_entry_function_with_parameters ... ok
+test test_generic_function_instantiation ... ok
+test test_large_vector ... ok
+test test_full_defi_swap_scenario ... ok
+test test_generic_function_instantiation_type_specific_values ... ok
+test test_linear_execution_with_source_map ... ok
+test test_loop_pattern ... ok
+test test_empty_trace_data_rejected ... ok
+test test_module_crossing_calls ... ok
+test test_multiple_return_values ... ok
+test test_no_source_map_entries_still_works ... ok
+test test_native_function_frame ... ok
+test test_nested_calls_a_calls_b_calls_c ... ok
+test test_recursive_function_calls ... ok
+test test_scenario_error_abort_with_code ... ok
+test test_simple_function_call ... ok
+test test_scenario_object_creation ... ok
+test test_scenario_vector_manipulation ... ok
+test test_source_map_dedup_same_line_no_duplicate_steps ... ok
+test test_value_address ... ok
+test test_scenario_token_transfer ... ok
+test test_struct_with_no_type_name ... ok
+test test_value_bool_true_false ... ok
+test test_value_u128 ... ok
+test test_struct_fields_correctly_converted_point_rectangle ... ok
+test test_value_nested_vector_of_structs ... ok
+test test_value_struct_with_named_fields ... ok
+test test_value_u16 ... ok
+test test_value_u256 ... ok
+test test_value_u32 ... ok
+test test_value_u64 ... ok
+test test_value_variant_no_fields ... ok
+test test_value_variant ... ok
+test test_value_u8 ... ok
+test test_value_vector ... ok
+test test_variant_with_no_type_name ... ok
+test test_vector_operations_produce_correct_element_values ... ok
+test test_wrong_version_rejected ... ok
+
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/test_converter.rs (target/debug/deps/test_converter-6c7c55a2f79c88ae)
+
+running 7 tests
+test test_debug_info_mode_filters_vm_temps_and_reads_on_move_source ... ok
+test test_move_to_ct_value_conversion ... ok
+test test_move_to_ct_step_mapping ... ok
+test test_move_to_ct_call_trace ... ok
+test test_move_trace_parser_basic ... ok
+test test_move_trace_3file_output ... ok
+test test_write_bundle_records_canonical_move_source_path_as_program ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running tests/test_converter_contract.rs (target/debug/deps/test_converter_contract-a7405ba606d7ff7c)
+
+running 19 tests
+test a_caller_resuming_on_the_line_its_callee_ended_on_gets_a_fresh_step ... ok
+test a_cross_module_user_call_is_qualified_for_every_spelling_of_address_zero ... ok
+test a_big_int_magnitude_is_minimal_big_endian_even_with_a_leading_one_byte ... ok
+test a_sui_event_payload_keeps_wide_integers_numeric_and_variant_tags ... ok
+test an_aborted_error_not_preceded_by_an_abort_instruction_keeps_the_bare_marker ... ok
+test an_aptos_handle_event_reports_its_message_once ... ok
+test aptos_function_ids_print_special_addresses_in_short_form ... ok
+test blank_and_whitespace_lines_between_trace_events_are_skipped ... ok
+test borrows_of_distinct_storage_cells_have_distinct_addresses ... ok
+test immutable_and_mutable_references_have_distinct_types ... ok
+test only_a_non_empty_visibility_tag_is_announced ... ok
+test ptb_commands_are_numbered_in_execution_order ... ok
+test reads_are_not_recorded_while_stepping_move_source_lines ... ok
+test the_test_entry_row_names_the_toplevel_module_and_function_once ... ok
+test unsigned_integers_up_to_i64_max_are_ints_and_wider_ones_big_ints ... ok
+test with_no_resolvable_line_the_trace_and_its_functions_start_on_line_one ... ok
+test a_move_path_that_is_not_a_file_names_the_program_by_its_stem ... ok
+test a_multi_value_return_is_typed_as_a_tuple ... ok
+test a_nested_generic_struct_is_typed_by_its_full_instantiation ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+
+     Running tests/test_ctfs_audit.rs (target/debug/deps/test_ctfs_audit-624fe67e61635715)
+
+running 3 tests
+test test_external_effect_emits_special_event ... ok
+test test_execution_error_emits_special_event ... ok
+test test_open_frame_parameters_staged_as_call_args ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_full_coverage.rs (target/debug/deps/test_full_coverage-631c4a9cd5bcc839)
+
+running 39 tests
+test test_abort_io_event_carries_abort_code ... ok
+test test_abort_via_ct_print_full ... ok
+test test_abilities_via_ct_print_full ... ok
+test test_address_literals_test_via_ct_print_full ... ok
+test test_boolean_and_integers_via_ct_print_full ... ok
+test test_boolean_and_integers_u128_overflow_uses_bigint ... ok
+test test_dynamic_field_test_via_ct_print_full ... ok
+test test_event_emit_test_via_ct_print_full ... ok
+test test_friend_visibility_test_via_ct_print_full ... ok
+test test_fibonacci_via_ct_print_full ... ok
+test test_generics_bool_arg_decodes_text ... ok
+test test_loops_one_step_per_source_line ... ok
+test test_generic_constraints_test_via_ct_print_full ... ok
+test test_hash_builtins_test_via_ct_print_full ... ok
+test test_generics_via_ct_print_full ... ok
+test test_module_init_test_via_ct_print_full ... ok
+test test_loops_via_ct_print_full ... ok
+test test_native_fun_test_via_ct_print_full ... ok
+test test_nested_calls_tuple_return_decodes_full_tuple ... ok
+test test_object_lifecycle_via_ct_print_full ... ok
+test test_nested_calls_via_ct_print_full ... ok
+test test_multi_test_module_test_via_ct_print_full ... ok
+test test_phantom_types_test_via_ct_print_full ... ok
+test test_option_test_via_ct_print_full ... ok
+test test_public_package_test_via_ct_print_full ... ok
+test test_references_via_ct_print_full ... ok
+test test_resources_via_ct_print_full ... ok
+test test_signer_test_via_ct_print_full ... ok
+test test_references_use_typed_reference_value_record ... ok
+test test_structs_uses_struct_value_record ... ok
+test test_string_test_via_ct_print_full ... ok
+test test_table_test_via_ct_print_full ... ok
+test test_tx_context_test_via_ct_print_full ... ok
+test test_variant_constructors_via_ct_print_full ... ok
+test test_vector_operations_test_via_ct_print_full ... ok
+test test_structs_via_ct_print_full ... ok
+test test_vectors_uses_sequence_value_record ... ok
+test test_wide_integer_via_ct_print_full ... ok
+test test_vectors_via_ct_print_full ... ok
+
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.43s
+
+     Running tests/test_move_debug_info.rs (target/debug/deps/test_move_debug_info-f37484f7d350c560)
+
+running 10 tests
+test a_function_definition_without_a_header_is_refused ... ok
+test a_column_points_at_the_mnemonic_unless_a_branch_label_precedes_it ... ok
+test a_blank_line_ends_a_disassembled_function_body ... ok
+test addresses_normalise_to_64_lowercase_hex_digits ... ok
+test line_lengths_count_every_line_and_no_phantom_last_line ... ok
+test a_local_package_is_discovered_from_a_source_file_inside_it ... ok
+test a_local_of_a_frame_not_on_the_stack_is_named_by_the_running_frame ... ok
+test functions_are_located_in_their_own_module_file_at_their_definition_line ... ok
+test steps_carry_the_debug_info_column ... ok
+test the_trace_starts_in_the_entry_functions_file_at_its_line_and_column ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running tests/test_prerequisites.rs (target/debug/deps/test_prerequisites-463155d71b2d99b2)
+
+running 4 tests
+test present_ct_print_is_returned ... ok
+test missing_ct_print_fails_the_test ... ok
+test a_directory_is_not_ct_print ... ok
+test missing_sui_fails_the_test ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_replay.rs (target/debug/deps/test_replay-7eb246381c61576a)
+
+running 8 tests
+test test_replay_config_defaults ... ok
+test test_find_trace_file_json ... ok
+test test_find_trace_file_zst ... ok
+test test_find_trace_file_missing ... ok
+test test_source_lookup_missing ... ok
+test test_source_lookup_finds_move_file ... ok
+test test_source_lookup_nested_dirs ... ok
+test test_replay_end_to_end_with_existing_trace ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/test_replay_temp_dirs.rs (target/debug/deps/test_replay_temp_dirs-6aeed1dafa2228a6)
+
+running 4 tests
+test aptos_replay_failure_leaves_no_temp_dir ... ok
+test sui_replay_failure_leaves_no_temp_dir ... ok
+test sui_replay_success_leaves_no_temp_dir ... ok
+test aptos_replay_success_leaves_no_temp_dir ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests/test_sui_integration.rs (target/debug/deps/test_sui_integration-bd3d866e74e0fb1a)
+
+running 4 tests
+test test_repro_sui_pin_matches_env_ps1 ... ok
+test test_windows_sui_pin_matches_dev_shell ... ok
+test test_sui_trace_ndjson_parsing ... ok
+test test_sui_move_trace_integration ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.69s
+
+     Running tests/test_sui_replay_dir.rs (target/debug/deps/test_sui_replay_dir-1c959ccc346a4d37)
+
+running 12 tests
+test a_derived_recording_id_is_a_uuidv7_of_the_transaction ... ok
+test a_module_whose_text_does_not_match_its_hash_is_refused_by_name ... ok
+test a_pinned_recording_id_makes_two_conversions_byte_identical ... ok
+test a_block_of_non_move_commands_interns_no_host_path ... ok
+test a_conversion_that_fails_part_way_leaves_no_container ... ok
+test a_trace_over_the_size_bound_is_refused_by_name_before_it_is_read ... ok
+test a_trace_with_no_events_is_refused_by_name_and_writes_nothing ... ok
+test each_step_lands_in_the_disassembly_of_the_package_that_ran ... ok
+test slots_are_named_parameters_first_then_locals_by_the_frame_that_owns_them ... ok
+test identical_inputs_produce_identical_events ... ok
+test positions_reports_every_step_and_call_without_decoding_values ... ok
+test recorded_paths_are_relative_to_the_replay_directory ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.06s
+
+   Doc-tests codetracer_move_recorder
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+bash tests/verify-cli-convention-no-silent-skip.sh
+ok: '--format' absent from top-level --help
+ok: 'CODETRACER_FORMAT' absent from top-level --help
+ok: '--help' present in top-level --help
+ok: '--version' present in top-level --help
+ok: 'ct print' present in top-level --help
+ok: '--format' absent from record --help
+ok: 'CODETRACER_FORMAT' absent from record --help
+ok: '--out-dir' present in record --help
+ok: '--format' absent from replay --help
+ok: 'CODETRACER_FORMAT' absent from replay --help
+ok: '--out-dir' present in replay --help
+ok: '--format' absent from aptos-replay --help
+ok: 'CODETRACER_FORMAT' absent from aptos-replay --help
+ok: '--out-dir' present in aptos-replay --help
+ok: 'codetracer-move-recorder' present in --version output
+ok: CODETRACER_MOVE_RECORDER_OUT_DIR referenced in src/
+ok: CODETRACER_MOVE_RECORDER_DISABLED referenced in src/
+verify-cli-convention-no-silent-skip: all checks passed
+------------------------------------------------------------------
+END STEP: just test
+  end:      2026-12-12T08:37:29Z
+  exit:     0
+  duration: 95s
+
+==================================================================
+STEP: just build
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 2400s
+  cmd:     export CODETRACER_NIM_LIB_DIR=/home/user/codetracer-trace-format-nim; just build
+  start:   2026-12-12T08:37:29Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+cargo build --locked
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling codetracer-move-recorder v0.1.0 (/home/user/codetracer-move-recorder)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 30.20s
+------------------------------------------------------------------
+END STEP: just build
+  end:      2026-12-12T08:37:59Z
+  exit:     0
+  duration: 30s
+
+==================================================================
+STEP: pre-commit hooks (.pre-commit-config.yaml) on the merge result staged against the base
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 1800s
+  cmd:     
+set -e
+WT=/home/gate/precommit-wt
+rm -rf $WT; git worktree prune
+git worktree add --detach $WT 8db2b8fb6f76b9e287d1cb770b101b482076c1bd
+cd $WT
+git reset --soft d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c
+echo '--- staged (git diff --cached --name-status d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c):'
+git diff --cached --name-status --no-renames
+echo '--- index tree == merge tree?'; test "$(git write-tree)" = "$(git rev-parse 8db2b8fb6f76b9e287d1cb770b101b482076c1bd^{tree})" && echo yes
+export PATH=/opt/gate/bin:$PATH
+rc=0
+uvx --from pre-commit==4.3.0 pre-commit run --show-diff-on-failure --color=never || rc=$?
+echo "pre-commit run (staged files) exit=$rc"
+cd /; git -C '/home/user/codetracer-move-recorder' worktree remove --force $WT
+exit $rc
+  start:   2026-12-12T08:37:59Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+Preparing worktree (detached HEAD 8db2b8f)
+HEAD is now at 8db2b8f Merge commit '400bcc1897c2f4e3dc82c1021b4bcb2034532952' into claude/land-codetracer-move-recorder-2
+--- staged (git diff --cached --name-status d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c):
+M	src/converter.rs
+M	tests/test_move_debug_info.rs
+M	tests/test_sui_replay_dir.rs
+--- index tree == merge tree?
+yes
+Downloading virtualenv (2.9MiB)
+ Downloaded virtualenv
+Installed 11 packages in 7ms
+[INFO] Initializing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Initializing environment for https://github.com/metacraft-labs/devops-modules.
+[INFO] Installing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+[INFO] Installing environment for https://github.com/metacraft-labs/devops-modules.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+check for added large files..............................................Passed
+ban added .ct recordings.............................(no files to check)Skipped
+pre-commit run (staged files) exit=0
+------------------------------------------------------------------
+END STEP: pre-commit hooks (.pre-commit-config.yaml) on the merge result staged against the base
+  end:      2026-12-12T08:38:10Z
+  exit:     1
+  duration: 11s
+
+==================================================================
+STEP: F2 direct checks on the added and changed paths (size <= 1024 KB, no *.ct)
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 300s
+  cmd:     
+set -e
+echo '--- paths the merge adds or changes vs the base (git diff --name-status d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd):'
+git diff --name-status --no-renames d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd
+bad=0
+for f in $(git diff --name-only --no-renames --diff-filter=ACMRT d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd); do
+  sz=$(git cat-file -s 8db2b8fb6f76b9e287d1cb770b101b482076c1bd:"$f"); kb=$(( (sz + 1023) / 1024 ))
+  echo "$f: $sz bytes ($kb KB)"
+  if [ $kb -gt 1024 ]; then echo "FAIL: $f exceeds 1024 KB"; bad=1; fi
+  case "$f" in *.ct|*.ct/*) echo "FAIL: $f is a .ct recording"; bad=1;; esac
+done
+echo "added files: $(git diff --name-only --no-renames --diff-filter=A d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd | wc -l)"
+exit $bad
+  start:   2026-12-12T08:38:10Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+--- paths the merge adds or changes vs the base (git diff --name-status d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd):
+M	src/converter.rs
+M	tests/test_move_debug_info.rs
+M	tests/test_sui_replay_dir.rs
+src/converter.rs: 88302 bytes (87 KB)
+tests/test_move_debug_info.rs: 16604 bytes (17 KB)
+tests/test_sui_replay_dir.rs: 24912 bytes (25 KB)
+added files: 0
+------------------------------------------------------------------
+END STEP: F2 direct checks on the added and changed paths (size <= 1024 KB, no *.ct)
+  end:      2026-12-12T08:38:11Z
+  exit:     1
+  duration: 1s
+
+##################################################################
+NOTE (harness defect in the two steps above, not a repository failure): both step bodies began with a top-level
+'set -e' and ended with an explicit 'exit'. On 'exit', bash runs the login shell's ~/.bash_logout (/etc/skel default),
+whose '[ -x /usr/bin/clear_console ] && /usr/bin/clear_console -q' fails without a terminal; under the inherited set -e
+that turns 'exit 0' into exit 1 (reproduced: bash -lc 'set -e; exit 0' as gate -> 1; ( set -e; exit 0 ) -> 0).
+Their own checks had passed: pre-commit printed exit=0 (large files: Passed; .ct: no files to check), and the F2 check
+printed no FAIL line (3 changed paths, 87/17/25 KB, 0 added). Both steps are re-run below with the body in a
+'( set -e ... )' subshell; the re-runs give these two steps' results. The other steps had no top-level set -e.
+##################################################################
+
+==================================================================
+STEP: pre-commit hooks (.pre-commit-config.yaml) on the merge result staged against the base
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 1800s
+  cmd:     
+( set -e
+WT=/home/gate/precommit-wt
+rm -rf $WT; git worktree prune
+git worktree add --detach $WT 8db2b8fb6f76b9e287d1cb770b101b482076c1bd
+cd $WT
+git reset --soft d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c
+echo '--- staged (git diff --cached --name-status d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c):'
+git diff --cached --name-status --no-renames
+echo '--- index tree == merge tree?'; test "$(git write-tree)" = "$(git rev-parse 8db2b8fb6f76b9e287d1cb770b101b482076c1bd^{tree})" && echo yes
+export PATH=/opt/gate/bin:$PATH
+rc=0
+uvx --from pre-commit==4.3.0 pre-commit run --show-diff-on-failure --color=never || rc=$?
+echo "pre-commit run (staged files) exit=$rc"
+cd /; git -C '/home/user/codetracer-move-recorder' worktree remove --force $WT
+exit $rc )
+  start:   2026-12-12T08:39:04Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+Preparing worktree (detached HEAD 8db2b8f)
+HEAD is now at 8db2b8f Merge commit '400bcc1897c2f4e3dc82c1021b4bcb2034532952' into claude/land-codetracer-move-recorder-2
+--- staged (git diff --cached --name-status d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c):
+M	src/converter.rs
+M	tests/test_move_debug_info.rs
+M	tests/test_sui_replay_dir.rs
+--- index tree == merge tree?
+yes
+check for added large files..............................................Passed
+ban added .ct recordings.............................(no files to check)Skipped
+pre-commit run (staged files) exit=0
+------------------------------------------------------------------
+END STEP: pre-commit hooks (.pre-commit-config.yaml) on the merge result staged against the base
+  end:      2026-12-12T08:39:05Z
+  exit:     0
+  duration: 1s
+
+==================================================================
+STEP: F2 direct checks on the added and changed paths (size <= 1024 KB, no *.ct)
+  as:      gate (uid 30033) via: runuser -u gate -- env -i HOME=/home/gate USER=gate LOGNAME=gate SHELL=/bin/bash bash -lc '...'
+  cwd:     /home/user/codetracer-move-recorder
+  timeout: 300s
+  cmd:     
+( set -e
+echo '--- paths the merge adds or changes vs the base (git diff --name-status d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd):'
+git diff --name-status --no-renames d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd
+bad=0
+for f in $(git diff --name-only --no-renames --diff-filter=ACMRT d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd); do
+  sz=$(git cat-file -s 8db2b8fb6f76b9e287d1cb770b101b482076c1bd:"$f"); kb=$(( (sz + 1023) / 1024 ))
+  echo "$f: $sz bytes ($kb KB)"
+  if [ $kb -gt 1024 ]; then echo "FAIL: $f exceeds 1024 KB"; bad=1; fi
+  case "$f" in *.ct|*.ct/*) echo "FAIL: $f is a .ct recording"; bad=1;; esac
+done
+echo "added files: $(git diff --name-only --no-renames --diff-filter=A d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd | wc -l)"
+exit $bad )
+  start:   2026-12-12T08:39:05Z
+------------------------------------------------------------------
+whoami: gate  HEAD at step start: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd  tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+--- paths the merge adds or changes vs the base (git diff --name-status d31ec3037d808f6be5159dc5d484b1b9d1c9ea3c 8db2b8fb6f76b9e287d1cb770b101b482076c1bd):
+M	src/converter.rs
+M	tests/test_move_debug_info.rs
+M	tests/test_sui_replay_dir.rs
+src/converter.rs: 88302 bytes (87 KB)
+tests/test_move_debug_info.rs: 16604 bytes (17 KB)
+tests/test_sui_replay_dir.rs: 24912 bytes (25 KB)
+added files: 0
+------------------------------------------------------------------
+END STEP: F2 direct checks on the added and changed paths (size <= 1024 KB, no *.ct)
+  end:      2026-12-12T08:39:05Z
+  exit:     0
+  duration: 0s
+
+=== SUMMARY (merged tree)
+merge commit: 8db2b8fb6f76b9e287d1cb770b101b482076c1bd   tree: 953747fd20df9927c7b16ce8aa3960d9f679e552
+every step record, in order (label | exit | duration | worktree):
+   1. ci.yml 'Build Nim trace writer library (sibling artifact)'|0|58s|/home/user/codetracer-move-recorder
+   2. just lint|0|87s|/home/user/codetracer-move-recorder
+   3. just verify-packaging-sources|0|0s|/home/user/codetracer-move-recorder
+   4. just test|0|95s|/home/user/codetracer-move-recorder
+   5. just build|0|30s|/home/user/codetracer-move-recorder
+   6. pre-commit hooks (.pre-commit-config.yaml) on the merge result staged against the base|1|11s|/home/user/codetracer-move-recorder
+   7. F2 direct checks on the added and changed paths (size <= 1024 KB, no *.ct)|1|1s|/home/user/codetracer-move-recorder
+   8. pre-commit hooks (.pre-commit-config.yaml) on the merge result staged against the base|0|1s|/home/user/codetracer-move-recorder
+   9. F2 direct checks on the added and changed paths (size <= 1024 KB, no *.ct)|0|0s|/home/user/codetracer-move-recorder
+final result per defined step:
+  1. ci.yml 'Build Nim trace writer library (sibling artifact)'  PASS (exit 0, 58s)
+  2. just lint (cargo fmt --check; clippy --all-targets -D warnings; CLI convention; package no-vacuous-pass)  PASS (exit 0, 87s)
+  3. just verify-packaging-sources (homebrew, nix, aur, scoop, chocolatey: all OK)  PASS (exit 0, 0s)
+  4. just test (build-ct-print; cargo test --locked; CLI convention)  PASS (exit 0, 95s)
+  5. just build  PASS (exit 0, 30s)
+  6. pre-commit hooks on the staged merge result  PASS (re-run exit 0, 1s; first attempt exit 1 = harness defect, see NOTE)
+  7. F2 direct checks on added/changed paths  PASS (re-run exit 0, 0s; first attempt exit 1 = harness defect, see NOTE)
+STEP COUNT: defined 7, ran 7, passed 7, failed 0.
+cargo test: 219 passed, 0 failed, 0 ignored, 0 filtered out, across 18 test targets plus doc-tests. The sui-driven suites ran against the real sui CLI:
+  test_sui_integration 4, test_column_aware 3, test_full_coverage 39, test_sui_replay_dir 12, test_comprehensive 52.
+  The reviewed branch's new test the_trace_starts_in_the_entry_functions_file_at_its_line_and_column and its two updated
+  tests (each_step_lands_in_the_disassembly_of_the_package_that_ran, positions_reports_every_step_and_call_without_decoding_values) ran: ok.
+Skips because of root / not root: none (0 ignored, 0 filtered out; no SKIP line in the output; the repository's
+  prerequisite checks fail instead of skipping). Gate defects of that kind: none.
+F2: the merge result was STAGED on top of the base in a scratch worktree (git reset --soft base; index tree == merge tree
+  verified) before the hooks ran, AND each added/changed path was checked directly. The merge adds 0 files and changes 3
+  (87 KB, 17 KB, 25 KB, none *.ct), so check-added-large-files passed and ban-added-ct-recordings had no file to check.
+Worktree after the gate: git status --porcelain --untracked-files=all -> 0 lines (clean).
+CI legs NOT RUN (see the F1 list above): ci.yml linux-arm64, macos-arm64; ci-reprobuild.yml all 5 legs; cross-repo-tests.yml
+  wdio-integration; publish-{aur,chocolatey,deb,homebrew,rpm,scoop}.yml (release-only workflows).
+
+=== BASE COMPARISON
+step | merged | base | note
+(none) | - | - | no step fails on the merged tree (7 of 7 final results exit 0), so no step needed a base run and nothing is PRE-EXISTING.
+The two 'exit: 1' records above (pre-commit hooks and F2 checks, first attempts) are the harness defect explained in the NOTE
+(bash login-shell logout under the step's own top-level set -e); re-run on the same merged tree and HEAD, both exit 0.
+
+TESTED TREE 953747fd20df9927c7b16ce8aa3960d9f679e552 (git rev-parse HEAD^{tree} at merge commit 8db2b8fb6f76b9e287d1cb770b101b482076c1bd, recorded before this log was added)
+gate finished: 2026-12-12T08:39:56Z
