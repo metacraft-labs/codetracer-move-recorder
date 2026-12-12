@@ -368,7 +368,7 @@ fn convert_events(
     // -- 2. Start the trace ----------------------------------------------------
     //
     // Peek the first OpenFrame/Instruction pair in the event stream to
-    // recover the user-facing source line of the first executed
+    // recover the user-facing source position of the first executed
     // bytecode op.  Without this, `TraceWriter::start` pins the entry
     // step at line 1 (the synthetic `module ... {` declaration), which
     // means the entry-step state panel — what the user sees when they
@@ -376,26 +376,31 @@ fn convert_events(
     // creates a new step at the real first source line, and every
     // Effect::Write/Read event after it attaches to that new step
     // rather than the synthetic one.  Seeding `start()` with the real
-    // first line and then suppressing the duplicate `register_step`
+    // first position and then suppressing the duplicate `register_step`
     // for the first matching instruction keeps the entry step aligned
-    // with the variables that get written there.
+    // with the variables that get written there.  The position is the
+    // one that instruction's own step would have: the file its code is
+    // in, which need not be the primary `source_path` (a trace recorded
+    // for one module's file can enter a function of another), and its
+    // debug-info column.
     //
     // The peek is best-effort: if no Instruction has a source mapping
     // (e.g. a hand-rolled fixture with no `build/` debug info and no
-    // explicit `SourceMapResolver`) we fall back to line 1 verbatim so
-    // the legacy single-step behaviour stays intact.  The debug-info
-    // half of the lookup is also gated on
+    // explicit `SourceMapResolver`) we fall back to line 1 of the
+    // primary source verbatim so the legacy single-step behaviour stays
+    // intact.  The debug-info half of the lookup is also gated on
     // `options.resolve_pc_lines_from_debug_info` so the
     // snapshot-based unit tests (which use `SourceMapResolver::empty`
     // against fixtures that have a `build/` tree) keep observing
     // the original `line == 1` entry seed.
-    let first_step_line = first_step_line(
+    let (first_step_path, first_step_line, first_step_column) = first_step(
         &events,
         source_map,
         &debug_info,
         options.resolve_pc_lines_from_debug_info,
+        source_path,
     )
-    .unwrap_or(1);
+    .unwrap_or((source_path, 1, None));
 
     // Opt the writer into column-aware step encoding *before* the first
     // `start` / `register_step_with_column` call.  Sticky for the
@@ -457,7 +462,15 @@ fn convert_events(
         .unwrap_or_default();
     register(writer, source_path, &primary_lengths);
 
-    TraceWriter::start(writer, source_path, Line(first_step_line as i64));
+    TraceWriter::start(writer, first_step_path, Line(first_step_line as i64));
+    // `start` takes no column.  It leaves the entry step pending, and a
+    // column delta written now lands on that pending step — the way
+    // `register_step_with_column` places every later step's column.
+    if let Some(column) = first_step_column
+        && column > 1
+    {
+        TraceWriter::write_delta_column(writer, i64::from(column) - 1);
+    }
 
     // Register common Move types.
     let mut type_ids = TypeIds::register(writer);
@@ -1135,22 +1148,24 @@ impl TypeIds {
 /// recursively-formatted struct/primitive name from the trace JSON.
 /// Unknown arg shapes fall back to the JSON's debug rendering so the
 /// key remains stable and unique.
-/// Peek the trace events to recover the first source line that the
-/// converter would emit a step at.  Returns `None` when no Instruction
+/// Peek the trace events to recover the first step that the converter
+/// would emit: its file, line and column, resolved as the step loop in
+/// `convert_events` resolves them.  Returns `None` when no Instruction
 /// resolves to a source line via either the explicit `SourceMapResolver`
 /// or the package's loaded `DebugInfo` (typically: synthetic hand-rolled
 /// fixtures with no `build/` debug info and an empty resolver).
 ///
-/// Used by `convert_trace_into_writer` to seed `TraceWriter::start` with
-/// the user-facing first line of the trace so the entry step lines up
+/// Used by `convert_events` to seed `TraceWriter::start` with the
+/// user-facing first position of the trace so the entry step lines up
 /// with the variables that get written there — see the comment at the
 /// call site for the GUI-test-stabilization rationale.
-fn first_step_line(
+fn first_step<'a>(
     events: &[TraceEvent],
     source_map: &SourceMapResolver,
-    debug_info: &DebugInfo,
+    debug_info: &'a DebugInfo,
     consult_debug_info: bool,
-) -> Option<u32> {
+    source_path: &'a Path,
+) -> Option<(&'a Path, u32, Option<u32>)> {
     // Walk the event stream while maintaining a minimal frame stack so
     // an `Instruction` is resolved against the *currently active*
     // function's binary_member_index (the Move VM's PC space is
@@ -1169,14 +1184,28 @@ fn first_step_line(
                 let Some(top) = stack.last() else {
                     continue;
                 };
-                if let Some((_, line)) = source_map.lookup(&top.module, *pc) {
-                    return Some(line);
-                }
-                if consult_debug_info
-                    && let Some(line) = top.function(debug_info).and_then(|fi| fi.pc_to_line(*pc))
+                let function = top.function(debug_info);
+                let line = if let Some((_, line)) = source_map.lookup(&top.module, *pc) {
+                    line
+                } else if consult_debug_info
+                    && let Some(line) = function.and_then(|fi| fi.pc_to_line(*pc))
                 {
-                    return Some(line);
-                }
+                    line
+                } else {
+                    continue;
+                };
+                // The file and column the step loop gives this
+                // instruction's step.
+                let path = function
+                    .and_then(|fi| fi.pc_path(*pc))
+                    .or_else(|| top.source_path(debug_info))
+                    .unwrap_or(source_path);
+                let column = if consult_debug_info {
+                    function.and_then(|fi| fi.pc_to_column(*pc))
+                } else {
+                    None
+                };
+                return Some((path, line, column));
             }
             _ => {}
         }
