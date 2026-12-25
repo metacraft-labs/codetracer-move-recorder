@@ -36,12 +36,14 @@ jobs:
   # unavailable, and a leg with no runner waits until the run is cancelled.
   # The leg runs in reprobuild-linux-arm64, which names no secret.
   choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: ubuntu-24.04-arm
       fallback: '["self-hosted","linux","arm64"]'
 
   reprobuild:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -184,6 +186,7 @@ jobs:
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
 
   reprobuild-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The Linux ARM leg, on the runner choose-linux-arm64 picks. This job
     # names no secret, so that runner is sent none: no Attic token, no
     # private substituters, no S3 log mirror. Its steps are otherwise
