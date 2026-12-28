@@ -873,4 +873,136 @@ mod replay_dir_cli {
             "a file the user already had must not be deleted"
         );
     }
+
+    #[test]
+    fn kept_sui_artifacts_stay_under_the_digest_and_record_the_node() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_sui(&sb);
+        let first = sb.run(&[
+            "replay",
+            "--digest",
+            DIGEST,
+            "--node",
+            "mainnet",
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--out-dir",
+            sb.out.to_str().unwrap(),
+        ]);
+        assert!(
+            first.status.success(),
+            "replay should succeed; stderr: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert!(
+            sb.kept.join(DIGEST).join("trace.json.zst").is_file(),
+            "Sui artifacts must stay at <replay-dir>/<digest>/"
+        );
+        // CONTROL: pull request #20 nests them under <node>/<digest>/.
+        assert!(
+            !sb.kept.join("mainnet").exists(),
+            "kept layout must not grow a node folder"
+        );
+        let identity = sb.kept.join(DIGEST).join("replay.json");
+        assert!(
+            identity.is_file(),
+            "the node and digest must be written beside the artifacts"
+        );
+        let text = fs::read_to_string(&identity).unwrap();
+        assert!(text.contains("mainnet"), "{text}");
+        assert!(text.contains(DIGEST), "{text}");
+    }
+
+    #[test]
+    fn a_kept_sui_dir_refuses_a_different_node_and_names_both() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_sui(&sb);
+        let first = sb.run(&[
+            "replay",
+            "--digest",
+            DIGEST,
+            "--node",
+            "mainnet",
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--out-dir",
+            sb.out.to_str().unwrap(),
+        ]);
+        assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+
+        let second_out = sb.kept.parent().unwrap().join("out-testnet");
+        fs::create_dir_all(&second_out).unwrap();
+        let second = sb.run(&[
+            "replay",
+            "--digest",
+            DIGEST,
+            "--node",
+            "testnet",
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--out-dir",
+            second_out.to_str().unwrap(),
+        ]);
+        assert!(
+            !second.status.success(),
+            "the same digest on another node must not reuse the kept folder; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        assert!(
+            stderr.contains("mainnet") && stderr.contains("testnet"),
+            "the error must name both nodes; {stderr}"
+        );
+    }
+
+    #[test]
+    fn a_relative_replay_dir_is_not_applied_twice() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_sui(&sb);
+        let work = sb.kept.parent().unwrap().to_path_buf();
+        let path = format!(
+            "{}:{}",
+            sb.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_codetracer-move-recorder"))
+            .args([
+                "replay",
+                "--digest",
+                DIGEST,
+                "--node",
+                "mainnet",
+                "--replay-dir",
+                "kept",
+                "--out-dir",
+                "out-rel",
+            ])
+            .current_dir(&work)
+            .env("PATH", path)
+            .env_remove("CODETRACER_MOVE_RECORDER_DISABLED")
+            .output()
+            .expect("failed to run codetracer-move-recorder");
+        assert!(
+            output.status.success(),
+            "a relative --replay-dir must work; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            work.join("kept").join(DIGEST).join("trace.json.zst").is_file(),
+            "the trace must land in kept/<digest>/"
+        );
+        // CONTROL: applying the relative path twice writes kept/mainnet/kept/...
+        // on pull request #20, or kept/kept/<digest> on the older layout.
+        assert!(
+            !work.join("kept").join("kept").exists(),
+            "relative --replay-dir was applied twice"
+        );
+        assert!(
+            !work.join("kept").join("mainnet").join("kept").exists(),
+            "relative --replay-dir was applied twice under the node folder"
+        );
+    }
 }

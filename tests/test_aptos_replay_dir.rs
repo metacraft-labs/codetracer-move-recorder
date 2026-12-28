@@ -1101,4 +1101,245 @@ mod replay_dir_cli {
         assert!(recording_holds_id(&ct, RECORDING_ID));
         assert!(sb.kept.is_dir());
     }
+
+    fn rejected_trace() -> &'static str {
+        version_one_trace()
+    }
+
+    fn fake_aptos_fails_once_then_succeeds(sandbox: &Sandbox) {
+        let fixture_trace = sandbox.bin.join("fixture-trace.json");
+        fs::write(&fixture_trace, unzstd(&fixture().join("trace.json.zst"))).unwrap();
+        let rejected = sandbox.bin.join("rejected.json");
+        fs::write(&rejected, rejected_trace()).unwrap();
+        let stamp = sandbox.bin.join("replay-count");
+        fs::write(&stamp, b"0").unwrap();
+        let masm_dir = fixture()
+            .join("0x0000000000000000000000000000000000000000000000000000000000000001/bytecode");
+        write_script(
+            &sandbox.bin,
+            "aptos",
+            &format!(
+                "if [ \"$1\" = --version ]; then echo 'aptos 0.0.0-test'; exit 0; fi\n\
+                 cmd=\"$1 $2\"; trace=; mv=; outdir=\n\
+                 while [ $# -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     --trace) trace=\"$2\"; shift ;;\n\
+                     --bytecode-path) mv=\"$2\"; shift ;;\n\
+                     --output-dir) outdir=\"$2\"; shift ;;\n\
+                   esac\n\
+                   shift\n\
+                 done\n\
+                 case \"$cmd\" in\n\
+                 'move replay')\n\
+                   n=$(cat '{stamp}')\n\
+                   n=$((n + 1))\n\
+                   echo \"$n\" > '{stamp}'\n\
+                   if [ \"$n\" = 1 ]; then\n\
+                     cp '{rejected}' \"$trace\"\n\
+                     echo 'replay diverged' >&2\n\
+                     exit 1\n\
+                   fi\n\
+                   cp '{fixture}' \"$trace\"\n\
+                   exit 0 ;;\n\
+                 'move disassemble') m=$(basename \"$mv\" .mv); cp '{masm}'/\"$m.mv.masm\" \"$outdir/\"; exit 0 ;;\n\
+                 esac\nexit 2\n",
+                stamp = stamp.display(),
+                rejected = rejected.display(),
+                fixture = fixture_trace.display(),
+                masm = masm_dir.display()
+            ),
+        );
+        write_script(
+            &sandbox.bin,
+            "curl",
+            "printf '{\"bytecode\":\"0xa11ceb0b\"}'\n",
+        );
+    }
+
+    #[test]
+    fn a_failed_replay_does_not_leave_a_reusable_trace() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos_fails_once_then_succeeds(&sb);
+
+        let first_out = sb.out("out-failed");
+        let first = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &first_out, &[]);
+        assert!(
+            !first.status.success(),
+            "the first replay must fail; stderr: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+
+        let second_out = sb.out("out-retry");
+        let second = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &second_out, &[]);
+        assert!(
+            second.status.success(),
+            "the second replay should retry and succeed; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let (names, _) = recording(&container(&second_out));
+        assert!(
+            names
+                .iter()
+                .any(|n| n.contains("aptos_account::transfer")),
+            "the retry must convert the successful replay, not the rejected trace; {names:?}"
+        );
+        // CONTROL: the rejected first-run trace named chain_id::get.
+        assert!(
+            !names.iter().any(|n| n.contains("chain_id::get")),
+            "the rejected trace of the failed run was converted; {names:?}"
+        );
+    }
+
+    #[test]
+    fn convert_divergent_trace_records_the_failed_runs_trace() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos_fails_once_then_succeeds(&sb);
+
+        let first_out = sb.out("out-failed");
+        let first = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &first_out, &[]);
+        assert!(!first.status.success());
+
+        let second_out = sb.out("out-divergent");
+        let second = aptos_replay(
+            &sb,
+            FIXTURE_VERSION,
+            "mainnet",
+            &second_out,
+            &["--convert-divergent-trace"],
+        );
+        assert!(
+            second.status.success(),
+            "--convert-divergent-trace should convert the leftover trace; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let (names, _) = recording(&container(&second_out));
+        assert!(
+            names.iter().any(|n| n.contains("chain_id::get")),
+            "the divergent trace must be the one converted; {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("aptos_account::transfer")),
+            "the successful fixture must not be replayed when converting the divergent trace; {names:?}"
+        );
+    }
+
+    #[test]
+    fn kept_artifacts_stay_at_the_replay_dir_top_and_record_identity() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos(&sb);
+        let out = sb.out("out-layout");
+        let output = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &out, &[]);
+        assert!(
+            output.status.success(),
+            "aptos-replay should succeed; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            sb.kept.join("trace.json").is_file(),
+            "trace.json must stay at the replay dir top; listing={:?}",
+            fs::read_dir(&sb.kept)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            sb.kept
+                .join("0x0000000000000000000000000000000000000000000000000000000000000001")
+                .is_dir(),
+            "module bytecode must stay at <replay-dir>/0x..."
+        );
+        // CONTROL: pull request #20 nests artifacts under <network>/<version>/.
+        assert!(
+            !sb.kept.join("mainnet").exists(),
+            "kept layout must not grow a network folder"
+        );
+        let identity = sb.kept.join("replay.json");
+        assert!(
+            identity.is_file(),
+            "network, transaction and version must be written beside the artifacts"
+        );
+        let text = fs::read_to_string(&identity).unwrap();
+        assert!(text.contains("mainnet"), "{text}");
+        assert!(text.contains(FIXTURE_VERSION), "{text}");
+    }
+
+    #[test]
+    fn a_kept_replay_dir_refuses_a_different_version_and_names_both() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos(&sb);
+        let first_out = sb.out("out-fixture");
+        let first = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &first_out, &[]);
+        assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+
+        let second_out = sb.out("out-version-1");
+        let second = aptos_replay(&sb, "1", "mainnet", &second_out, &[]);
+        assert!(
+            !second.status.success(),
+            "reusing a kept folder for another version must fail; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        assert!(
+            stderr.contains(FIXTURE_VERSION) && stderr.contains('1'),
+            "the error must name both versions; {stderr}"
+        );
+    }
+
+    #[test]
+    fn a_kept_folder_without_identity_is_reused_with_a_warning() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos(&sb);
+        // An older kept folder: trace and module dirs, no identity file.
+        fs::write(
+            sb.kept.join("trace.json"),
+            unzstd(&fixture().join("trace.json.zst")),
+        )
+        .unwrap();
+        let src = fixture()
+            .join("0x0000000000000000000000000000000000000000000000000000000000000001");
+        let dst = sb
+            .kept
+            .join("0x0000000000000000000000000000000000000000000000000000000000000001");
+        copy_dir(&src, &dst);
+
+        let out = sb.out("out-legacy");
+        let output = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &out, &[]);
+        assert!(
+            output.status.success(),
+            "a folder without replay.json must still convert; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.to_lowercase().contains("warning"),
+            "missing identity must warn; {stderr}"
+        );
+        let (names, _) = recording(&container(&out));
+        assert!(
+            names
+                .iter()
+                .any(|n| n.contains("aptos_account::transfer")),
+            "{names:?}"
+        );
+    }
+
+    fn copy_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let to = dst.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
 }

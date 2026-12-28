@@ -450,3 +450,296 @@ mod source_dir_cli {
             .collect()
     }
 }
+
+// ---- `--source-dir` matches modules by address and loads every package ----
+//
+// MOCK JUSTIFICATION: `sui` is replaced by a small shell script first on
+// `PATH`. The real CLI replays a transaction fetched from a live GraphQL
+// node, which a test cannot depend on. The script writes a committed trace
+// from `tests/fixtures/source_dir_packages/`. Everything the recorder does
+// with that output runs unmocked.
+
+#[cfg(unix)]
+mod source_dir_packages {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+
+    const DIGEST: &str = "SourceDirPackageDigest";
+
+    fn manifest_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn fixtures() -> PathBuf {
+        manifest_dir().join("tests/fixtures/source_dir_packages")
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -e\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    struct Sandbox {
+        _root: tempfile::TempDir,
+        bin: PathBuf,
+        out: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let root = tempfile::TempDir::new().unwrap();
+            let bin = root.path().join("bin");
+            let out = root.path().join("out");
+            fs::create_dir_all(&bin).unwrap();
+            Sandbox {
+                _root: root,
+                bin,
+                out,
+            }
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            let path = format!(
+                "{}:{}",
+                self.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            Command::new(env!("CARGO_BIN_EXE_codetracer-move-recorder"))
+                .args(args)
+                .env("PATH", path)
+                .env_remove("CODETRACER_MOVE_RECORDER_DISABLED")
+                .output()
+                .expect("failed to run codetracer-move-recorder")
+        }
+    }
+
+    fn fake_sui_writes(sandbox: &Sandbox, trace: &Path) {
+        write_script(
+            &sandbox.bin,
+            "sui",
+            &format!(
+                "case \"$1\" in\n\
+                 --version) echo 'sui 0.0.0-test'; exit 0 ;;\n\
+                 replay)\n\
+                   out=.; digest=\n\
+                   while [ $# -gt 0 ]; do\n\
+                     case \"$1\" in -o) out=\"$2\"; shift ;; --digest) digest=\"$2\"; shift ;; esac\n\
+                     shift\n\
+                   done\n\
+                   mkdir -p \"$out/$digest\"\n\
+                   cp '{}' \"$out/$digest/trace.json.zst\"\n\
+                   exit 0 ;;\n\
+                 esac\nexit 2\n",
+                trace.display()
+            ),
+        );
+    }
+
+    fn container(out: &Path) -> PathBuf {
+        let cts: Vec<PathBuf> = fs::read_dir(out)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "ct"))
+            .collect();
+        assert_eq!(cts.len(), 1, "{cts:?}");
+        cts.into_iter().next().unwrap()
+    }
+
+    fn positions(ct: &Path) -> serde_json::Value {
+        codetracer_move_recorder::positions::container_positions(ct)
+            .expect("positions reads the bundle")
+    }
+
+    fn paths_and_lines(doc: &serde_json::Value) -> (Vec<String>, Vec<i64>) {
+        let paths: Vec<String> = doc["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap().to_string())
+            .collect();
+        let lines: Vec<i64> = doc["line"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_i64().unwrap())
+            .collect();
+        (paths, lines)
+    }
+
+    fn replay_with_source(sb: &Sandbox, source_dir: &Path, digest: &str) -> Output {
+        sb.run(&[
+            "replay",
+            "--digest",
+            digest,
+            "--source-dir",
+            source_dir.to_str().unwrap(),
+            "--out-dir",
+            sb.out.to_str().unwrap(),
+        ])
+    }
+
+    #[test]
+    fn source_dir_without_build_keeps_an_existing_move_file() {
+        static NIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_sui_writes(
+            &sb,
+            &manifest_dir().join(
+                "test-programs/move/flow_test/traces/flow_test__flow_test__test_computation.json.zst",
+            ),
+        );
+        let source_dir = sb.bin.join("sources-only");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::copy(
+            manifest_dir().join("test-programs/move/flow_test/sources/flow_test.move"),
+            source_dir.join("flow_test.move"),
+        )
+        .unwrap();
+        // CONTROL: this directory has no `build/` tree, so debug info cannot
+        // name the module that ran.
+        assert!(!source_dir.join("build").exists());
+
+        let output = replay_with_source(&sb, &source_dir, DIGEST);
+        assert!(
+            output.status.success(),
+            "replay --source-dir without build/ should still convert; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.to_lowercase().contains("warning"),
+            "unmatched --source-dir must warn; stderr: {stderr}"
+        );
+
+        let (paths, _) = paths_and_lines(&positions(&container(&sb.out)));
+        assert!(
+            paths.iter().any(|p| p.ends_with("flow_test.move")),
+            "the recording must name a .move file that exists; paths={paths:?}"
+        );
+        // CONTROL: a missing `transaction.move` is the unmatched fallback
+        // pull request #20 writes.
+        assert!(
+            !paths.iter().any(|p| p.ends_with("transaction.move")),
+            "recording named transaction.move, which does not exist; paths={paths:?}"
+        );
+        assert!(
+            source_dir.join("flow_test.move").is_file(),
+            "the named source must exist on disk"
+        );
+    }
+
+    #[test]
+    fn source_dir_does_not_map_another_packages_pool_onto_the_users_pool() {
+        static NIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_sui_writes(&sb, &fixtures().join("traces/other_pool.json.zst"));
+        let source_dir = fixtures().join("user_pool");
+        let user_pool = source_dir.join("sources/pool.move");
+        assert!(user_pool.is_file());
+
+        let output = replay_with_source(&sb, &source_dir, DIGEST);
+        assert!(
+            output.status.success(),
+            "replay should convert; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let doc = positions(&container(&sb.out));
+        let paths: Vec<&str> = doc["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        let lines: Vec<i64> = doc["line"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_i64().unwrap())
+            .collect();
+        let path_ids: Vec<u64> = doc["pathId"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_u64().unwrap())
+            .collect();
+
+        // The trace ran `0xabc::pool`. The user's package is `0x0::pool`.
+        // Matching by short name alone would place the step on line 5 of
+        // the user's pool.move (`1`).
+        let mapped_to_user_body = path_ids.iter().zip(&lines).any(|(pid, line)| {
+            paths
+                .get(*pid as usize)
+                .is_some_and(|p| p.ends_with("user_pool/sources/pool.move") || p.ends_with("sources/pool.move"))
+                && *line == 5
+        });
+        assert!(
+            !mapped_to_user_body,
+            "steps of 0xabc::pool landed on the user's pool.move line 5; paths={paths:?} lines={lines:?}"
+        );
+        assert!(
+            stderr.to_lowercase().contains("warning"),
+            "an unmatched module must warn; stderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn source_dir_loads_debug_info_from_every_package() {
+        static NIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_sui_writes(&sb, &fixtures().join("traces/alpha_then_beta.json.zst"));
+        let source_dir = fixtures();
+
+        let output = replay_with_source(&sb, &source_dir, DIGEST);
+        assert!(
+            output.status.success(),
+            "replay --source-dir with two packages should succeed; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc = positions(&container(&sb.out));
+        let paths: Vec<&str> = doc["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        let lines: Vec<i64> = doc["line"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_i64().unwrap())
+            .collect();
+        let path_ids: Vec<u64> = doc["pathId"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_u64().unwrap())
+            .collect();
+
+        let hit = |suffix: &str, line: i64| {
+            path_ids.iter().zip(&lines).any(|(pid, l)| {
+                paths.get(*pid as usize).is_some_and(|p| p.ends_with(suffix)) && *l == line
+            })
+        };
+        assert!(
+            hit("pkg_alpha/sources/alpha.move", 4),
+            "alpha's swap body must be mapped; paths={paths:?} lines={lines:?}"
+        );
+        assert!(
+            hit("pkg_beta/sources/beta.move", 7),
+            "beta's swap body must be mapped; paths={paths:?} lines={lines:?}"
+        );
+        // CONTROL: loading only the first package leaves the other module
+        // without a source line of its own.
+        assert!(
+            paths.iter().any(|p| p.ends_with("pkg_alpha/sources/alpha.move"))
+                && paths.iter().any(|p| p.ends_with("pkg_beta/sources/beta.move")),
+            "both packages must appear in the recording; paths={paths:?}"
+        );
+    }
+}
