@@ -33,9 +33,13 @@
 //! `tools/chain/lib/aptos-source.mjs`); a module with them is positioned on
 //! its source and its locals are named — see
 //! [`DebugInfo::from_aptos_replay_dir`], which refuses a map that is not
-//! bound to the bytes and texts beside it.  With
-//! `--replay-dir` the directory is kept and reused: an existing trace is not
-//! replayed again and existing modules are not fetched again.
+//! bound to the bytes and texts beside it.  With `--replay-dir` the
+//! artifacts of one network and version are kept under
+//! `<replay-dir>/<network>/<version>/` and reused: an existing trace there
+//! is not replayed again and existing modules are not fetched again.  A
+//! directory that already holds `trace.json` at its top from an older
+//! layout is left in place and is not reused, because that file does not
+//! record which network or version it belongs to.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -120,11 +124,18 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
         Some(dir) => {
             fs::create_dir_all(dir)
                 .wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
-            // Absolute, because the CLI runs with this directory as its
-            // working directory and is handed paths inside it.
-            let dir = fs::canonicalize(dir)
-                .wrap_err_with(|| format!("Failed to resolve {}", dir.display()))?;
-            (dir, None)
+            // One folder per network and version, so a kept trace is only
+            // reused for the transaction that was asked for.  Absolute,
+            // because the CLI runs with this directory as its working
+            // directory and is handed paths inside it.
+            let slot = dir
+                .join(replay::kept_artifact_key(&config.network))
+                .join(config.txn_version.to_string());
+            fs::create_dir_all(&slot)
+                .wrap_err_with(|| format!("Failed to create {}", slot.display()))?;
+            let slot = fs::canonicalize(&slot)
+                .wrap_err_with(|| format!("Failed to resolve {}", slot.display()))?;
+            (slot, None)
         }
         None => {
             let scratch = tempfile::Builder::new()
