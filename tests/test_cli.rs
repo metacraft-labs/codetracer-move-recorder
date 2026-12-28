@@ -167,10 +167,12 @@ fn record_creates_output_files() {
 ///    `<package_root>/build/<PackageName>/debug_info/<Module>.json` is
 ///    available (see `crate::move_debug_info`); for hand-rolled NDJSON
 ///    fixtures without a `build/` directory the recorder falls back to
-///    synthetic `local_<N>` slot names.  Stack pushes/pops surface as
-///    `stack_top` / `popped` regardless.  Each binding must surface in
-///    the trace as a step variable with a decoded `Int` ValueRecord
-///    whose `i` field matches the literal value from the source program.
+///    synthetic `local_<N>` slot names.  With debug-info source-line
+///    stepping, VM stack temporaries (`stack_top` / `popped`) are
+///    filtered and the source locals carry the values.  Each binding
+///    must surface in the trace as a step variable with a decoded `Int`
+///    ValueRecord whose `i` field matches the literal value from the
+///    source program.
 ///
 /// Pre-2026-05-08 the recorder shipped a `--format json` mode and a
 /// trace.json file was written directly.  The convention now mandates
@@ -456,10 +458,10 @@ fn test_recorded_trace_via_ct_print_json() {
     //   slot 1 (`doubled`)  = 84
     //   slot 2 (`sum_val`)  = 42
     // (`b = 32` is consumed before being stored back into a
-    //  long-lived slot, so it surfaces only via the stack stream below.
-    //  `final_result = 94` similarly is computed and immediately fed
-    //  into the assert, so it surfaces via the stack stream rather than
-    //  a dedicated local write.)
+    //  long-lived slot.  `final_result = 94` is computed and immediately
+    //  fed into the assert.  Debug-info source-line stepping filters
+    //  the VM `stack_top` / `popped` temporaries, so those two
+    //  intermediates are not required here.)
     let expected_locals: &[(&str, i64)] = &[("a", 10), ("sum_val", 42), ("doubled", 84)];
     for (name, value) in expected_locals {
         assert!(
@@ -468,24 +470,13 @@ fn test_recorded_trace_via_ct_print_json() {
              observed = {observed_vars:?}"
         );
     }
-
-    // The full canonical value sequence (10, 32, 42, 84, 94) must
-    // surface across the stack-track variables.  This pins down the
-    // intermediate values that aren't bound to long-lived locals — in
-    // particular `b = 32` and `final_result = 94`.  We require each
-    // value to appear at least once in `stack_top` or `popped`.
-    let stack_values: Vec<i64> = observed_vars
-        .iter()
-        .filter(|(n, _)| n == "stack_top" || n == "popped")
-        .map(|(_, v)| *v)
-        .collect();
-    for expected in [10_i64, 32, 42, 84, 94] {
-        assert!(
-            stack_values.contains(&expected),
-            "expected canonical value {expected} to surface in \
-             stack_top/popped stream; observed stack values = {stack_values:?}"
-        );
-    }
+    assert!(
+        observed_vars
+            .iter()
+            .all(|(n, _)| n != "stack_top" && n != "popped"),
+        "debug-info source-line stepping filters VM stack temporaries; \
+         observed = {observed_vars:?}"
+    );
 }
 
 // ===========================================================================
@@ -936,6 +927,50 @@ fn record_source_path_that_does_not_fit_the_trace_still_converts() {
     assert!(
         lines.iter().all(|&line| line == 1),
         "a --source path outside the traced package cannot resolve debug-info lines; got {lines:?}"
+    );
+}
+
+/// `--source` naming a different module in the same package still
+/// finds that package's `build/` debug info, so PCs resolve to the
+/// traced module's real source lines even though the recording's
+/// primary path is the `--source` file.
+#[test]
+fn record_source_of_another_module_in_the_same_package_still_maps_lines() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("ct-traces");
+    let other_module = flow_test_package_dir().join("sources/abilities_test.move");
+
+    let output = cargo_bin()
+        .args(["record", "--out-dir"])
+        .arg(&out_dir)
+        .args(["--source"])
+        .arg(&other_module)
+        .arg(flow_test_trace_fixture())
+        .output()
+        .expect("failed to run recorder");
+    assert!(
+        output.status.success(),
+        "--source of another module in the same package must still convert; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_source_of_another_module_in_the_same_package_still_maps_lines",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "the trace still records test_computation; got {functions:?}"
+    );
+    let lines = step_lines(&doc);
+    let mut unique = lines.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique,
+        vec![136, 137, 138, 139, 140, 141, 142, 144],
+        "package debug info still maps the computation trace; got {lines:?}"
     );
 }
 

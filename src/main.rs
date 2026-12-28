@@ -312,7 +312,7 @@ fn detect_move_cli() -> eyre::Result<String> {
     bail!(
         "no Move toolchain on PATH (need `sui` or `aptos` to run `move test --trace`). \
          Override with the CODETRACER_MOVE_CLI environment variable."
-    )
+    );
 }
 
 /// Minimal which-style PATH probe.  Returns the first PATH entry that
@@ -377,12 +377,60 @@ fn run_move_test_with_trace(cli: &str, package_root: &Path) -> eyre::Result<Path
     Ok(traces_dir)
 }
 
+/// Module component of a Sui or Aptos unit-test trace filename.
+///
+/// Sui writes `<package>__<module>__<test>.json.zst`; Aptos / the Move
+/// CLI write `<address>__<module>__<test>.json.zst`.  The module is
+/// always the second `__`-separated field.  A substring search is not
+/// enough: with package and module both named `flow_test`, every
+/// `<pkg>__…` file contains `flow_test`.
+fn trace_file_module(file_name: &str) -> Option<&str> {
+    let stem = file_name
+        .strip_suffix(".json.zst")
+        .or_else(|| file_name.strip_suffix(".json"))?;
+    let mut parts = stem.split("__");
+    let package_or_address = parts.next()?;
+    let module = parts.next()?;
+    let test = parts.next()?;
+    if package_or_address.is_empty() || module.is_empty() || test.is_empty() {
+        return None;
+    }
+    Some(module)
+}
+
+/// Number of non-empty lines after the version header.  A trace that is
+/// only `{"version":3}` has no execution to record.
+fn trace_event_count(trace_data: &[u8]) -> usize {
+    String::from_utf8_lossy(trace_data)
+        .lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .count()
+}
+
+/// Refuse a header-only trace with the same `NO-TRACE-EVENTS` token
+/// `replay` uses, so a recording without any execution is not written.
+fn refuse_empty_trace(trace_file: &Path, trace_data: &[u8]) -> eyre::Result<()> {
+    if trace_event_count(trace_data) == 0 {
+        bail!(
+            "{}: {} holds no trace events",
+            replay::NO_TRACE_EVENTS,
+            trace_file.display()
+        );
+    }
+    Ok(())
+}
+
 /// Pick a trace file inside `traces_dir` to convert into a CodeTracer
 /// recording.  The Sui/Aptos toolchains emit one file per `#[test]`
-/// function (`<package>__<module>__<test>.json.zst`).  When the source
-/// path identifies a module, we prefer traces whose filename references
-/// that module so multi-module packages don't degenerate to whichever
-/// test happens to sort first lexicographically.
+/// function (`<package|address>__<module>__<test>.json.zst`).  The
+/// source file stem is the module name; only traces whose module
+/// component equals that stem are candidates.
+///
+/// One matching test is recorded.  Several matching tests are refused
+/// and listed: the repository documents no rule for choosing among
+/// them.  No match is also an error, rather than falling back to
+/// whichever file sorts first.
 ///
 /// Returns the selected trace file's path.
 fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBuf> {
@@ -409,25 +457,47 @@ fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBu
     // — important for tests that compare results across invocations.
     candidates.sort();
 
-    // Prefer a trace whose filename embeds the source module stem.  The
-    // toolchain encodes the test target as `<pkg>__<module>__<test>`, so
-    // matching on `source_path` 's file stem (e.g. `flow_test`) is the
-    // simplest reliable selector across Sui/Aptos.
-    if let Some(stem) = source_path
+    let stem = source_path
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        && let Some(matched) = candidates.iter().find(|p| {
+        .ok_or_else(|| {
+            eyre!(
+                "could not read a module name from source path {}",
+                source_path.display()
+            )
+        })?;
+
+    let matched: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.contains(stem))
-                .unwrap_or(false)
+                .and_then(trace_file_module)
+                == Some(stem)
         })
-    {
-        return Ok(matched.clone());
-    }
+        .collect();
 
-    Ok(candidates[0].clone())
+    match matched.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => {
+            bail!(
+                "no Move trace for module `{stem}` in {}",
+                traces_dir.display()
+            );
+        }
+        several => {
+            let listed = several
+                .iter()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                .collect::<Vec<_>>()
+                .join("\n  ");
+            bail!(
+                "several traces match module `{stem}` in {}; list the one to record:\n  {listed}",
+                traces_dir.display()
+            );
+        }
+    }
 }
 
 /// Read a (possibly zstd-compressed) Move NDJSON trace file into a byte
@@ -487,6 +557,7 @@ fn record_from_move_source(
     );
 
     let trace_data = load_trace_bytes(&trace_file)?;
+    refuse_empty_trace(&trace_file, &trace_data)?;
 
     // The conversion needs a representative source path so the resulting
     // CTFS bundle can resolve breakpoints to the user-facing file.  The
@@ -578,6 +649,7 @@ fn main() -> eyre::Result<()> {
             } else {
                 // Legacy pre-computed-trace mode.
                 let trace_data = load_trace_bytes(&trace_file)?;
+                refuse_empty_trace(&trace_file, &trace_data)?;
 
                 // Determine source path (use provided --source or derive
                 // from trace file).
@@ -588,7 +660,18 @@ fn main() -> eyre::Result<()> {
                 // come in a later milestone when we parse .mvsm files.
                 let source_map = SourceMapResolver::empty();
 
-                converter::convert_trace(&trace_data, &source_map, &source_path, &out_dir)?;
+                // Same enrichments as `record <file.move>`: per-source-line
+                // steps from the package debug info, and the MoveTestEntry
+                // baseline event.  Without this, a finished trace records
+                // a single step on line 1.
+                let options = converter::ConverterOptions::default().for_ct_record_flow();
+                converter::convert_trace_with_options(
+                    &trace_data,
+                    &source_map,
+                    &source_path,
+                    &out_dir,
+                    options,
+                )?;
             }
 
             eprintln!("Trace files written to {}", out_dir.display());
