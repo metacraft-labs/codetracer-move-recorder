@@ -741,24 +741,12 @@ fn copy_flow_test_package_skeleton(dest: &Path) {
     .unwrap();
 }
 
-/// A Move CLI stand-in: `record <file.move>` always runs
+/// A Move CLI stand-in built by cargo: `record <file.move>` always runs
 /// `<cli> move test --trace --path <pkg>`.  The tests plant the traces
 /// themselves, so the stub only has to succeed and leave `traces/` alone.
-fn write_stub_move_cli(dir: &Path) -> PathBuf {
-    let path = dir.join("stub-move-cli");
-    std::fs::write(
-        &path,
-        "#!/bin/sh\n# Accept `move test --trace --path <pkg>` and succeed.\nexit 0\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-    }
-    path
+/// A compiled binary runs on Windows; a `#!/bin/sh` file does not.
+fn stub_move_cli() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_move-cli-stub"))
 }
 
 fn record_move_with_stub(
@@ -1035,7 +1023,7 @@ fn record_move_selects_trace_whose_module_matches_the_source() {
         package.join("traces/flow_test__flow_test__test_computation.json.zst"),
     )
     .unwrap();
-    let stub = write_stub_move_cli(tmp.path());
+    let stub = stub_move_cli();
     let out_dir = tmp.path().join("ct-traces");
 
     let output = record_move_with_stub(
@@ -1094,7 +1082,7 @@ fn record_move_selects_aptos_named_trace_by_exact_module() {
         package.join("traces/0xabc__flow_test__test_computation.json.zst"),
     )
     .unwrap();
-    let stub = write_stub_move_cli(tmp.path());
+    let stub = stub_move_cli();
     let out_dir = tmp.path().join("ct-traces");
 
     let output = record_move_with_stub(
@@ -1146,7 +1134,7 @@ fn record_move_selects_abilities_module_rather_than_package_name_substring() {
         package.join("traces/flow_test__abilities_test__test_abilities.json.zst"),
     )
     .unwrap();
-    let stub = write_stub_move_cli(tmp.path());
+    let stub = stub_move_cli();
     let out_dir = tmp.path().join("ct-traces");
 
     let output = record_move_with_stub(
@@ -1194,7 +1182,7 @@ fn record_move_several_tests_of_module_lists_them() {
         package.join("traces/flow_test__flow_test__test_abilities.json.zst"),
     )
     .unwrap();
-    let stub = write_stub_move_cli(tmp.path());
+    let stub = stub_move_cli();
     let out_dir = tmp.path().join("ct-traces");
 
     let output = record_move_with_stub(
@@ -1217,5 +1205,304 @@ fn record_move_several_tests_of_module_lists_them() {
     assert!(
         stderr.contains("flow_test__flow_test__test_abilities.json.zst"),
         "error must list the abilities trace of the same module; stderr:\n{stderr}"
+    );
+}
+
+fn int_stack_values(doc: &serde_json::Value) -> Vec<i64> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
+        .filter_map(|v| {
+            let name = v["varname"].as_str()?;
+            if name != "stack_top" && name != "popped" {
+                return None;
+            }
+            let value = v.get("value")?;
+            if value["kind"].as_str()? != "Int" {
+                return None;
+            }
+            value["i"].as_i64()
+        })
+        .collect()
+}
+
+/// A ready-made computation trace recorded with no package debug info
+/// must keep the stack values 32 and 94.  The derived `--source` path
+/// ends in `.move`, but no line is mapped, so the VM stack filter must
+/// stay off.
+#[test]
+fn record_ready_made_trace_without_debug_info_keeps_stack_values() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let trace_copy = tmp
+        .path()
+        .join("flow_test__flow_test__test_computation.json.zst");
+    std::fs::copy(flow_test_trace_fixture(), &trace_copy).expect("copy computation fixture");
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = cargo_bin()
+        .args(["record", "--out-dir"])
+        .arg(&out_dir)
+        .arg(&trace_copy)
+        .env_remove("CODETRACER_MOVE_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run recorder");
+    assert!(
+        output.status.success(),
+        "recording a ready-made trace without debug info must succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let ct_path = find_ct_file(&out_dir);
+    let doc = ct_print_full(
+        "record_ready_made_trace_without_debug_info_keeps_stack_values",
+        &ct_path,
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "the recording must contain test_computation; got {functions:?}"
+    );
+    let lines = step_lines(&doc);
+    assert!(
+        !lines.is_empty(),
+        "conversion without debug info must still emit steps"
+    );
+    assert!(
+        lines.iter().all(|&line| line == 1),
+        "without debug info every step stays on line 1; got {lines:?}"
+    );
+    let stack_values = int_stack_values(&doc);
+    for expected in [32_i64, 94] {
+        assert!(
+            stack_values.contains(&expected),
+            "value {expected} must remain as a stack event when no line is mapped; \
+             observed stack values = {stack_values:?}"
+        );
+    }
+}
+
+/// `sources/demo.move` declaring `module p::math` must select
+/// `p__math__smoke.json.zst`.  The file stem `demo` is not the module.
+#[test]
+fn record_move_uses_module_declaration_when_file_stem_differs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("pkg");
+    std::fs::create_dir_all(package.join("sources")).unwrap();
+    std::fs::create_dir_all(package.join("traces")).unwrap();
+    std::fs::write(
+        package.join("Move.toml"),
+        "[package]\nname = \"p\"\nedition = \"2024.beta\"\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("sources/demo.move"),
+        "module p::math {\n    #[test]\n    fun smoke() {}\n}\n",
+    )
+    .unwrap();
+    // A second trace so the single-trace fallback cannot hide a stem match.
+    std::fs::copy(
+        flow_test_abilities_trace_fixture(),
+        package.join("traces/p__other__decoy.json.zst"),
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_trace_fixture(),
+        package.join("traces/p__math__smoke.json.zst"),
+    )
+    .unwrap();
+    let stub = stub_move_cli();
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = record_move_with_stub(
+        &package,
+        &package.join("sources/demo.move"),
+        &out_dir,
+        &stub,
+    );
+    assert!(
+        output.status.success(),
+        "record demo.move must select the math module trace; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_move_uses_module_declaration_when_file_stem_differs",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "the math-module trace must be the one recorded; got {functions:?}"
+    );
+    assert!(
+        !functions.iter().any(|f| f.ends_with("test_abilities")),
+        "must not record the decoy trace; got {functions:?}"
+    );
+}
+
+/// `module a::b;` is a declaration too, and `module` text in comments
+/// or strings is not.
+#[test]
+fn record_move_reads_semicolon_module_and_ignores_comments_and_strings() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("pkg");
+    std::fs::create_dir_all(package.join("sources")).unwrap();
+    std::fs::create_dir_all(package.join("traces")).unwrap();
+    std::fs::write(
+        package.join("Move.toml"),
+        "[package]\nname = \"p\"\nedition = \"2024.beta\"\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("sources/demo.move"),
+        "// module p::commented {\n\
+         /* module p::blocked { */\n\
+         module p::math;\n\
+         fun unused() {\n\
+             let _ = b\"module p::bytes\";\n\
+             let _ = x\"6d6f64756c65\";\n\
+             let _ = \"module p::quoted\";\n\
+         }\n",
+    )
+    .unwrap();
+    // A second trace so the single-trace fallback cannot hide a bad parse.
+    std::fs::copy(
+        flow_test_abilities_trace_fixture(),
+        package.join("traces/p__other__decoy.json.zst"),
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_trace_fixture(),
+        package.join("traces/p__math__smoke.json.zst"),
+    )
+    .unwrap();
+    let stub = stub_move_cli();
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = record_move_with_stub(
+        &package,
+        &package.join("sources/demo.move"),
+        &out_dir,
+        &stub,
+    );
+    assert!(
+        output.status.success(),
+        "semicolon module declaration must select p__math__smoke; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = ct_print_full(
+        "record_move_reads_semicolon_module_and_ignores_comments_and_strings",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "must record the math module trace, not the decoy; got {functions:?}"
+    );
+    assert!(
+        !functions.iter().any(|f| f.ends_with("test_abilities")),
+        "must not record the decoy trace; got {functions:?}"
+    );
+}
+
+/// When the source declares no module, names come from the compiler's
+/// `build/<pkg>/debug_info/<Module>.json` files.
+#[test]
+fn record_move_uses_compiler_debug_info_module_names() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("pkg");
+    copy_flow_test_package_skeleton(&package);
+    std::fs::write(
+        package.join("sources/demo.move"),
+        "// no module declaration in this file\n",
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_abilities_trace_fixture(),
+        package.join("traces/flow_test__abilities_test__test_abilities.json.zst"),
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_trace_fixture(),
+        package.join("traces/flow_test__flow_test__test_computation.json.zst"),
+    )
+    .unwrap();
+    let stub = stub_move_cli();
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = record_move_with_stub(
+        &package,
+        &package.join("sources/demo.move"),
+        &out_dir,
+        &stub,
+    );
+    assert!(
+        output.status.success(),
+        "compiler debug info must name module flow_test; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = ct_print_full(
+        "record_move_uses_compiler_debug_info_module_names",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "compiler module flow_test must select the computation trace; got {functions:?}"
+    );
+    assert!(
+        !functions.iter().any(|f| f.ends_with("test_abilities")),
+        "must not record the abilities_test decoy; got {functions:?}"
+    );
+}
+
+/// If only one trace exists, use it even when the file stem is not the
+/// module name.
+#[test]
+fn record_move_uses_the_only_trace_when_stem_differs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("pkg");
+    std::fs::create_dir_all(package.join("sources")).unwrap();
+    std::fs::create_dir_all(package.join("traces")).unwrap();
+    std::fs::write(
+        package.join("Move.toml"),
+        "[package]\nname = \"p\"\nedition = \"2024.beta\"\n[dependencies]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("sources/demo.move"),
+        "module p::math {\n    #[test]\n    fun smoke() {}\n}\n",
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_trace_fixture(),
+        package.join("traces/p__math__smoke.json.zst"),
+    )
+    .unwrap();
+    let stub = stub_move_cli();
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = record_move_with_stub(
+        &package,
+        &package.join("sources/demo.move"),
+        &out_dir,
+        &stub,
+    );
+    assert!(
+        output.status.success(),
+        "the only trace must be recorded; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = ct_print_full(
+        "record_move_uses_the_only_trace_when_stem_differs",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "the only trace must be the one recorded; got {functions:?}"
     );
 }

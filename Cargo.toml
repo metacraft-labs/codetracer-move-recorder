@@ -45,4 +45,10 @@ sha2 = "0.10"
 # removed when the command finishes.
 tempfile = "3"
 
+# Stand-in for `sui` / `aptos` in CLI tests.  A `#!/bin/sh` script
+# without an extension cannot run on Windows; this binary can.
+[[bin]]
+name = "move-cli-stub"
+path = "src/bin/move_cli_stub.rs"
+
 [dev-dependencies]
