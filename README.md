@@ -56,10 +56,9 @@ codetracer-move-recorder aptos-replay --txn-version <VERSION> --network mainnet 
 ```
 
 The bundle names each module's disassembly relative to the replay directory
-(`0x<address>/bytecode/<module>.mv.masm`); keep it with `--replay-dir`.
-`--replay-dir` stores each network and version in its own folder
-(`<DIR>/<NETWORK>/<VERSION>/`). The public fullnodes rate-limit anonymous
-clients; `--node-api-key` (or `APTOS_NODE_API_KEY`) lifts the limit.
+(`0x<address>/bytecode/<module>.mv.masm`); keep it with `--replay-dir`. The
+public fullnodes rate-limit anonymous clients; `--node-api-key` (or
+`APTOS_NODE_API_KEY`) lifts the limit.
 
 The recorder always writes traces in the canonical CodeTracer CTFS multi-stream
 format. There is no `--format` flag — see "Converting traces" below for

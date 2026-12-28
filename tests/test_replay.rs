@@ -672,10 +672,9 @@ mod source_dir_packages {
         // Matching by short name alone would place the step on line 5 of
         // the user's pool.move (`1`).
         let mapped_to_user_body = path_ids.iter().zip(&lines).any(|(pid, line)| {
-            paths
-                .get(*pid as usize)
-                .is_some_and(|p| p.ends_with("user_pool/sources/pool.move") || p.ends_with("sources/pool.move"))
-                && *line == 5
+            paths.get(*pid as usize).is_some_and(|p| {
+                p.ends_with("user_pool/sources/pool.move") || p.ends_with("sources/pool.move")
+            }) && *line == 5
         });
         assert!(
             !mapped_to_user_body,
@@ -723,7 +722,10 @@ mod source_dir_packages {
 
         let hit = |suffix: &str, line: i64| {
             path_ids.iter().zip(&lines).any(|(pid, l)| {
-                paths.get(*pid as usize).is_some_and(|p| p.ends_with(suffix)) && *l == line
+                paths
+                    .get(*pid as usize)
+                    .is_some_and(|p| p.ends_with(suffix))
+                    && *l == line
             })
         };
         assert!(
@@ -737,8 +739,12 @@ mod source_dir_packages {
         // CONTROL: loading only the first package leaves the other module
         // without a source line of its own.
         assert!(
-            paths.iter().any(|p| p.ends_with("pkg_alpha/sources/alpha.move"))
-                && paths.iter().any(|p| p.ends_with("pkg_beta/sources/beta.move")),
+            paths
+                .iter()
+                .any(|p| p.ends_with("pkg_alpha/sources/alpha.move"))
+                && paths
+                    .iter()
+                    .any(|p| p.ends_with("pkg_beta/sources/beta.move")),
             "both packages must appear in the recording; paths={paths:?}"
         );
     }

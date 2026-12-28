@@ -9,11 +9,29 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eyre::{Result, WrapErr, bail, eyre};
+use serde::{Deserialize, Serialize};
 
 use crate::converter;
 use crate::move_debug_info::{DebugInfo, ReplayModuleRejection};
 use crate::move_types::TraceEvent;
 use crate::source_lookup::SourceLookup;
+
+/// Identity of the transaction a kept `--replay-dir` holds.  Written
+/// beside the artifacts so a later run can refuse a different network,
+/// transaction or version instead of converting the wrong trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayIdentity {
+    pub network: String,
+    pub transaction: String,
+    pub version: String,
+}
+
+/// File name of [`ReplayIdentity`] beside a kept replay's artifacts.
+pub const REPLAY_IDENTITY_FILE: &str = "replay.json";
+
+/// Mark left beside `trace.json` when `aptos move replay` wrote a trace
+/// and then failed, so the next run does not convert that rejected file.
+pub const FAILED_TRACE_MARK: &str = "trace.json.failed";
 
 /// Configuration for replaying a transaction.
 ///
@@ -74,7 +92,16 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
     // holds this transaction.  A scratch directory is removed when
     // `_scratch` drops, after the trace has been converted.
     let (base, _scratch) = match &config.replay_dir {
-        Some(dir) => (dir.clone(), None),
+        Some(dir) => {
+            fs::create_dir_all(dir)
+                .wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
+            // Absolute, because `sui replay` runs with this directory as
+            // its working directory and is handed `-o` of the same path.
+            // A relative `--replay-dir` would otherwise be applied twice.
+            let dir = fs::canonicalize(dir)
+                .wrap_err_with(|| format!("Failed to resolve {}", dir.display()))?;
+            (dir, None)
+        }
         None => {
             let scratch = tempfile::Builder::new()
                 .prefix(&format!("sui-replay-{}-", config.digest))
@@ -83,15 +110,17 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
             (scratch.path().to_path_buf(), Some(scratch))
         }
     };
-    // Kept artifacts live under a folder named for the node as well as the
-    // digest: the same digest on another node is another transaction.
-    // A directory that already holds `<digest>/` from an older layout is
-    // left in place and is not reused, because it does not record which
-    // node it came from.
-    let node_dir = base.join(kept_artifact_key(&config.node));
-    let tx_dir = node_dir.join(&config.digest);
-    if !tx_dir.join("trace.json.zst").is_file() {
-        run_sui_replay(&config.node, &config.digest, &node_dir)?;
+    let tx_dir = base.join(&config.digest);
+    let identity = ReplayIdentity {
+        network: config.node.clone(),
+        transaction: config.digest.clone(),
+        version: config.digest.clone(),
+    };
+    if tx_dir.join("trace.json.zst").is_file() || tx_dir.join("trace.json").is_file() {
+        check_kept_identity(&tx_dir, &identity)?;
+    } else {
+        run_sui_replay(&config.node, &config.digest, &base)?;
+        write_kept_identity(&tx_dir, &identity)?;
     }
 
     // Step 2: With explicit Move sources, convert against them (the
@@ -120,21 +149,45 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
     }
 }
 
-/// A filesystem-safe folder name for a network or node label.  Named
-/// networks (`mainnet`, `testnet`, `devnet`) stay readable; a URL is
-/// rewritten so `/` and `:` cannot escape the kept replay directory.
-pub(crate) fn kept_artifact_key(label: &str) -> String {
-    let key: String = label
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if key.is_empty() { "_".to_string() } else { key }
+/// Compare a kept folder's identity with the transaction that was asked
+/// for.  A folder that has no identity file is accepted with a warning.
+pub fn check_kept_identity(dir: &Path, asked: &ReplayIdentity) -> Result<()> {
+    let path = dir.join(REPLAY_IDENTITY_FILE);
+    if !path.is_file() {
+        eprintln!(
+            "[codetracer-move-recorder] warning: {} has no {REPLAY_IDENTITY_FILE}; \
+             reusing the kept artifacts without checking network, transaction and version",
+            dir.display()
+        );
+        return Ok(());
+    }
+    let text =
+        fs::read_to_string(&path).wrap_err_with(|| format!("Failed to read {}", path.display()))?;
+    let kept: ReplayIdentity = serde_json::from_str(&text)
+        .wrap_err_with(|| format!("{} is not a replay identity", path.display()))?;
+    if kept != *asked {
+        bail!(
+            "kept replay directory {} holds network={} transaction={} version={}, \
+             but this run asked for network={} transaction={} version={}",
+            dir.display(),
+            kept.network,
+            kept.transaction,
+            kept.version,
+            asked.network,
+            asked.transaction,
+            asked.version
+        );
+    }
+    Ok(())
+}
+
+/// Write [`ReplayIdentity`] beside the artifacts in `dir`.
+pub fn write_kept_identity(dir: &Path, identity: &ReplayIdentity) -> Result<()> {
+    fs::create_dir_all(dir).wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
+    let path = dir.join(REPLAY_IDENTITY_FILE);
+    let text =
+        serde_json::to_string_pretty(identity).wrap_err("Failed to encode replay identity")?;
+    fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
 }
 
 /// What converting a `sui replay` directory loaded and refused.
@@ -336,11 +389,18 @@ fn first_frame_source(trace_data: &[u8], debug_info: &DebugInfo) -> Option<PathB
         .skip(1)
         .filter_map(|line| serde_json::from_str::<TraceEvent>(line).ok())
         .find_map(|event| match event {
-            TraceEvent::OpenFrame { frame, .. } => Some(
-                debug_info
-                    .module_source_path(&frame.version_id, &frame.module.name)?
-                    .to_path_buf(),
-            ),
+            TraceEvent::OpenFrame { frame, .. } => {
+                let package = if frame.version_id.is_empty() {
+                    frame.module.address.as_str()
+                } else {
+                    frame.version_id.as_str()
+                };
+                Some(
+                    debug_info
+                        .module_source_path(package, &frame.module.name)?
+                        .to_path_buf(),
+                )
+            }
             _ => None,
         })
 }
@@ -393,40 +453,76 @@ pub fn replay_from_existing_trace_bounded(
     max_trace_bytes: u64,
     recording_id: Option<&str>,
 ) -> Result<()> {
+    let fallback = fallback_source_from_dirs(search_dirs);
     convert_replay_trace(
         trace_file,
         out_dir,
         max_trace_bytes,
         recording_id,
-        || Ok((debug_info_from_source_dirs(search_dirs), Vec::new())),
+        || {
+            let debug_info = DebugInfo::from_source_dirs(search_dirs);
+            if source_dir_matches_trace(trace_file, &debug_info)? {
+                Ok((debug_info, Vec::new()))
+            } else {
+                eprintln!(
+                    "[codetracer-move-recorder] warning: --source-dir matched no module by \
+                     address and name; keeping the source file a directory walk finds"
+                );
+                Ok((DebugInfo::empty(), Vec::new()))
+            }
+        },
         converter::ConverterOptions::default(),
-        "transaction.move",
+        fallback.to_string_lossy().as_ref(),
     )
     .map(|_| ())
 }
 
-/// Load the package debug info that sits beside the Move sources in
-/// `search_dirs`.  The source file of the module that ran is then taken
-/// from that debug info (`first_frame_source`), not from whichever `.move`
-/// file a directory walk finds first.
-fn debug_info_from_source_dirs(search_dirs: &[PathBuf]) -> DebugInfo {
-    match first_move_source(search_dirs) {
-        Some(path) => DebugInfo::discover(&path),
-        None => DebugInfo::empty(),
+/// True when debug info loaded from `--source-dir` names at least one
+/// module the trace opened, by address and name.
+fn source_dir_matches_trace(trace_file: &Path, debug_info: &DebugInfo) -> Result<bool> {
+    if debug_info.module_count() == 0 {
+        return Ok(false);
     }
+    let trace_data = read_trace_file(trace_file)?;
+    let text = std::str::from_utf8(&trace_data).unwrap_or("");
+    Ok(text.lines().skip(1).any(|line| {
+        serde_json::from_str::<TraceEvent>(line)
+            .ok()
+            .and_then(|event| match event {
+                TraceEvent::OpenFrame { frame, .. } => {
+                    let package = if frame.version_id.is_empty() {
+                        frame.module.address.as_str()
+                    } else {
+                        frame.version_id.as_str()
+                    };
+                    debug_info.module_source_path(package, &frame.module.name)
+                }
+                _ => None,
+            })
+            .is_some()
+    }))
 }
 
-fn first_move_source(search_dirs: &[PathBuf]) -> Option<PathBuf> {
-    search_dirs.iter().find_map(|dir| {
-        if !dir.exists() {
-            return None;
-        }
-        walkdir::WalkDir::new(dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .find(|e| e.path().extension().is_some_and(|ext| ext == "move"))
-            .map(|e| e.path().to_path_buf())
-    })
+/// The source path `--source-dir` used before debug-info matching: a
+/// `.move` file a directory walk finds, or `transaction.move`.
+fn fallback_source_from_dirs(search_dirs: &[PathBuf]) -> PathBuf {
+    let source_lookup = SourceLookup::new(search_dirs.to_vec());
+    source_lookup
+        .resolve("main")
+        .or_else(|| {
+            search_dirs.iter().find_map(|dir| {
+                if dir.exists() {
+                    walkdir::WalkDir::new(dir)
+                        .into_iter()
+                        .filter_map(|e| e.ok())
+                        .find(|e| e.path().extension().is_some_and(|ext| ext == "move"))
+                        .map(|e| e.path().to_path_buf())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| PathBuf::from("transaction.move"))
 }
 
 /// Run `sui replay --trace --digest <DIGEST> --node <NODE> -o <OUT>`, which

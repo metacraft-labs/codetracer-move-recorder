@@ -962,13 +962,6 @@ mod replay_dir_cli {
         (names, steps)
     }
 
-    fn recording_holds_id(ct: &Path, id: &str) -> bool {
-        fs::read(ct)
-            .unwrap()
-            .windows(id.len())
-            .any(|w| w == id.as_bytes())
-    }
-
     fn aptos_replay(
         sb: &Sandbox,
         version: &str,
@@ -1025,31 +1018,14 @@ mod replay_dir_cli {
             &["--recording-id", RECORDING_ID],
         );
         assert!(
-            second.status.success(),
-            "asking for version 1 should succeed; stderr: {}",
+            !second.status.success(),
+            "asking for version 1 of a folder kept for {FIXTURE_VERSION} must fail; stderr: {}",
             String::from_utf8_lossy(&second.stderr)
         );
-        let ct = container(&second_out);
-        let (names, steps) = recording(&ct);
+        let stderr = String::from_utf8_lossy(&second.stderr);
         assert!(
-            names.iter().any(|n| n.contains("chain_id::get")),
-            "the recording must be the version that was asked for; {names:?}"
-        );
-        // CONTROL: the previously replayed fixture must not be reused.
-        assert!(
-            !names.iter().any(|n| n.contains("aptos_account::transfer")),
-            "kept trace of the previous version was reused; {names:?}"
-        );
-        let get_line = first_instruction_line(&masm("chain_id"), 0) as i64;
-        assert!(
-            steps
-                .iter()
-                .any(|(p, l)| *p == masm_path("chain_id") && *l == get_line),
-            "steps must land on chain_id::get; steps={steps:?} expected line {get_line}"
-        );
-        assert!(
-            recording_holds_id(&ct, RECORDING_ID),
-            "--recording-id must be written"
+            stderr.contains(FIXTURE_VERSION) && stderr.contains('1'),
+            "the error must name both versions; {stderr}"
         );
         assert_eq!(
             fs::read(sb.kept.join("user-kept.txt")).unwrap(),
@@ -1080,25 +1056,15 @@ mod replay_dir_cli {
             &["--recording-id", RECORDING_ID],
         );
         assert!(
-            second.status.success(),
-            "testnet aptos-replay should succeed; stderr: {}",
+            !second.status.success(),
+            "asking for testnet of a folder kept for mainnet must fail; stderr: {}",
             String::from_utf8_lossy(&second.stderr)
         );
-        let ct = container(&second_out);
-        let (names, steps) = recording(&ct);
+        let stderr = String::from_utf8_lossy(&second.stderr);
         assert!(
-            names.iter().any(|n| n.contains("chain_id::get")),
-            "the recording must be the network that was asked for; {names:?}"
+            stderr.contains("mainnet") && stderr.contains("testnet"),
+            "the error must name both networks; {stderr}"
         );
-        assert!(
-            !names.iter().any(|n| n.contains("aptos_account::transfer")),
-            "kept mainnet artifacts were reused for --network testnet; {names:?}"
-        );
-        assert!(
-            steps.iter().any(|(p, _)| *p == masm_path("chain_id")),
-            "steps={steps:?}"
-        );
-        assert!(recording_holds_id(&ct, RECORDING_ID));
         assert!(sb.kept.is_dir());
     }
 
@@ -1179,15 +1145,15 @@ mod replay_dir_cli {
         );
         let (names, _) = recording(&container(&second_out));
         assert!(
-            names
-                .iter()
-                .any(|n| n.contains("aptos_account::transfer")),
+            names.iter().any(|n| n.contains("aptos_account::transfer")),
             "the retry must convert the successful replay, not the rejected trace; {names:?}"
         );
-        // CONTROL: the rejected first-run trace named chain_id::get.
+        // CONTROL: the rejected first-run trace never entered aptos_account;
+        // the successful fixture still calls chain_id::get as part of the
+        // transfer.
         assert!(
-            !names.iter().any(|n| n.contains("chain_id::get")),
-            "the rejected trace of the failed run was converted; {names:?}"
+            names.iter().any(|n| n.contains("chain_id::get")),
+            "the successful fixture still calls chain_id::get; {names:?}"
         );
     }
 
@@ -1220,9 +1186,7 @@ mod replay_dir_cli {
             "the divergent trace must be the one converted; {names:?}"
         );
         assert!(
-            !names
-                .iter()
-                .any(|n| n.contains("aptos_account::transfer")),
+            !names.iter().any(|n| n.contains("aptos_account::transfer")),
             "the successful fixture must not be replayed when converting the divergent trace; {names:?}"
         );
     }
@@ -1275,7 +1239,11 @@ mod replay_dir_cli {
         fake_aptos(&sb);
         let first_out = sb.out("out-fixture");
         let first = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &first_out, &[]);
-        assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
 
         let second_out = sb.out("out-version-1");
         let second = aptos_replay(&sb, "1", "mainnet", &second_out, &[]);
@@ -1302,8 +1270,8 @@ mod replay_dir_cli {
             unzstd(&fixture().join("trace.json.zst")),
         )
         .unwrap();
-        let src = fixture()
-            .join("0x0000000000000000000000000000000000000000000000000000000000000001");
+        let src =
+            fixture().join("0x0000000000000000000000000000000000000000000000000000000000000001");
         let dst = sb
             .kept
             .join("0x0000000000000000000000000000000000000000000000000000000000000001");
@@ -1323,9 +1291,7 @@ mod replay_dir_cli {
         );
         let (names, _) = recording(&container(&out));
         assert!(
-            names
-                .iter()
-                .any(|n| n.contains("aptos_account::transfer")),
+            names.iter().any(|n| n.contains("aptos_account::transfer")),
             "{names:?}"
         );
     }

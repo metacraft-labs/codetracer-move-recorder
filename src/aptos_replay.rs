@@ -33,13 +33,13 @@
 //! `tools/chain/lib/aptos-source.mjs`); a module with them is positioned on
 //! its source and its locals are named — see
 //! [`DebugInfo::from_aptos_replay_dir`], which refuses a map that is not
-//! bound to the bytes and texts beside it.  With `--replay-dir` the
-//! artifacts of one network and version are kept under
-//! `<replay-dir>/<network>/<version>/` and reused: an existing trace there
-//! is not replayed again and existing modules are not fetched again.  A
-//! directory that already holds `trace.json` at its top from an older
-//! layout is left in place and is not reused, because that file does not
-//! record which network or version it belongs to.
+//! bound to the bytes and texts beside it.  With
+//! `--replay-dir` the directory is kept and reused: an existing trace is not
+//! replayed again and existing modules are not fetched again.  The kept
+//! folder records the network, transaction and version in `replay.json`;
+//! a mismatch is refused.  A trace left by a failed replay is marked
+//! `trace.json.failed` and is not converted unless `--convert-divergent-trace`
+//! is given.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -82,6 +82,8 @@ pub struct AptosReplayConfig {
     pub recording_id: Option<String>,
     /// Output directory for CodeTracer trace files.
     pub out_dir: PathBuf,
+    /// Convert a trace left by a failed replay instead of refusing it.
+    pub convert_divergent_trace: bool,
 }
 
 impl AptosReplayConfig {
@@ -96,6 +98,7 @@ impl AptosReplayConfig {
             max_trace_bytes: DEFAULT_MAX_TRACE_BYTES,
             recording_id: None,
             out_dir: PathBuf::from("./ct-traces/"),
+            convert_divergent_trace: false,
         }
     }
 }
@@ -124,18 +127,11 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
         Some(dir) => {
             fs::create_dir_all(dir)
                 .wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
-            // One folder per network and version, so a kept trace is only
-            // reused for the transaction that was asked for.  Absolute,
-            // because the CLI runs with this directory as its working
-            // directory and is handed paths inside it.
-            let slot = dir
-                .join(replay::kept_artifact_key(&config.network))
-                .join(config.txn_version.to_string());
-            fs::create_dir_all(&slot)
-                .wrap_err_with(|| format!("Failed to create {}", slot.display()))?;
-            let slot = fs::canonicalize(&slot)
-                .wrap_err_with(|| format!("Failed to resolve {}", slot.display()))?;
-            (slot, None)
+            // Absolute, because the CLI runs with this directory as its
+            // working directory and is handed paths inside it.
+            let dir = fs::canonicalize(dir)
+                .wrap_err_with(|| format!("Failed to resolve {}", dir.display()))?;
+            (dir, None)
         }
         None => {
             let scratch = tempfile::Builder::new()
@@ -147,8 +143,33 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
     };
 
     let trace_file = dir.join("trace.json");
-    if !trace_file.is_file() {
-        run_aptos_replay(config, &trace_file, &dir)?;
+    let failed_mark = dir.join(replay::FAILED_TRACE_MARK);
+    let identity = replay::ReplayIdentity {
+        network: config.network.clone(),
+        transaction: config.txn_version.to_string(),
+        version: config.txn_version.to_string(),
+    };
+    let reuse_failed =
+        config.convert_divergent_trace && failed_mark.is_file() && trace_file.is_file();
+    if reuse_failed {
+        eprintln!(
+            "[codetracer-move-recorder] converting the divergent trace left by a failed replay \
+             ({})",
+            trace_file.display()
+        );
+    } else if trace_file.is_file() && !failed_mark.is_file() {
+        replay::check_kept_identity(&dir, &identity)?;
+    } else {
+        if let Err(err) = run_aptos_replay(config, &trace_file, &dir) {
+            if trace_file.is_file() {
+                let _ = fs::write(&failed_mark, b"failed\n");
+            }
+            return Err(err);
+        }
+        let _ = fs::remove_file(&failed_mark);
+        if config.replay_dir.is_some() {
+            replay::write_kept_identity(&dir, &identity)?;
+        }
     }
 
     let modules = executed_modules(&replay::read_trace_file(&trace_file)?)?;

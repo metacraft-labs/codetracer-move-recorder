@@ -135,10 +135,9 @@ enum Commands {
         #[arg(long, alias = "rpc-url", default_value = "mainnet")]
         node: String,
 
-        /// Keep `sui replay`'s artifacts here (`<DIR>/<NODE>/<DIGEST>/`).
-        /// When that folder already holds the transaction's trace, the
-        /// transaction is converted without replaying it again.  A folder
-        /// left by an older layout (`<DIR>/<DIGEST>/`) is not reused.
+        /// Keep `sui replay`'s artifacts here (`<DIR>/<DIGEST>/`).  When it
+        /// already holds the transaction's trace, the transaction is
+        /// converted without replaying it again.
         #[arg(long)]
         replay_dir: Option<PathBuf>,
 
@@ -196,15 +195,18 @@ enum Commands {
         #[arg(long, env = "APTOS_NODE_API_KEY", hide_env_values = true)]
         node_api_key: Option<String>,
 
-        /// Keep the replay's artifacts here, under
-        /// `<DIR>/<NETWORK>/<VERSION>/`: `trace.json` and, per module,
+        /// Keep the replay's artifacts here: `trace.json` and, per module,
         /// `0x<address>/bytecode/<module>.mv` and its `.mv.masm`
-        /// disassembly.  An existing trace for that network and version is
-        /// not replayed again and existing modules are not fetched again.
-        /// A `trace.json` left at the top of `<DIR>` by an older layout is
-        /// not reused.
+        /// disassembly.  An existing trace is not replayed again and
+        /// existing modules are not fetched again.
         #[arg(long)]
         replay_dir: Option<PathBuf>,
+
+        /// Convert a trace left by a failed `aptos move replay` instead of
+        /// replaying again.  Without this flag that leftover trace is marked
+        /// and is not reused.
+        #[arg(long)]
+        convert_divergent_trace: bool,
 
         /// Refuse a trace larger than this many bytes (`TRACE-TOO-LARGE`).
         #[arg(long, default_value_t = replay::DEFAULT_MAX_TRACE_BYTES)]
@@ -316,7 +318,7 @@ fn detect_move_cli() -> eyre::Result<String> {
     bail!(
         "no Move toolchain on PATH (need `sui` or `aptos` to run `move test --trace`). \
          Override with the CODETRACER_MOVE_CLI environment variable."
-    )
+    );
 }
 
 /// Minimal which-style PATH probe.  Returns the first PATH entry that
@@ -645,6 +647,7 @@ fn main() -> eyre::Result<()> {
             replay_dir,
             max_trace_bytes,
             recording_id,
+            convert_divergent_trace,
             out_dir,
         } => {
             if recording_disabled() {
@@ -665,6 +668,7 @@ fn main() -> eyre::Result<()> {
                 max_trace_bytes,
                 recording_id,
                 out_dir,
+                convert_divergent_trace,
             };
 
             let conversion = aptos_replay::aptos_replay_transaction(&config)?;

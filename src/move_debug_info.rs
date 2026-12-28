@@ -48,6 +48,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use walkdir::WalkDir;
+
 use serde::Deserialize;
 
 /// Per-function debug info extracted from `<Module>.json`.
@@ -258,6 +260,63 @@ impl DebugInfo {
             }
             if let Some((module_name, info)) = parse_module_debug_json(&path) {
                 self.modules.insert(module_name, info);
+            }
+        }
+    }
+
+    /// Load debug info of every package under `search_dirs`, keyed by
+    /// module address and name.  `--source-dir` uses this so two packages
+    /// that both define `pool` stay distinct, and so a directory that
+    /// holds several packages contributes all of them.
+    pub fn from_source_dirs(search_dirs: &[PathBuf]) -> Self {
+        let mut store = Self::empty();
+        for dir in search_dirs {
+            if dir.is_dir() {
+                store.load_source_packages(dir);
+            }
+        }
+        store
+    }
+
+    fn load_source_packages(&mut self, dir: &Path) {
+        let mut build_dirs = Vec::new();
+        if dir.join("build").is_dir() {
+            build_dirs.push(dir.join("build"));
+        }
+        for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+            if entry.file_type().is_dir() && entry.file_name() == "build" {
+                let path = entry.path().to_path_buf();
+                if !build_dirs.iter().any(|seen| seen == &path) {
+                    build_dirs.push(path);
+                }
+            }
+        }
+        for build_dir in build_dirs {
+            let Ok(packages) = fs::read_dir(&build_dir) else {
+                continue;
+            };
+            for pkg in packages.flatten() {
+                let info_dir = pkg.path().join("debug_info");
+                if info_dir.is_dir() {
+                    self.load_from_info_dir_by_address(&info_dir);
+                }
+            }
+        }
+    }
+
+    fn load_from_info_dir_by_address(&mut self, info_dir: &Path) {
+        let Ok(entries) = fs::read_dir(info_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some((address, module_name, info)) = parse_module_debug_json_with_address(&path)
+            {
+                self.by_package
+                    .insert((normalize_address(&address), module_name), info);
             }
         }
     }
@@ -704,9 +763,14 @@ fn strip_label(line: &str) -> &str {
 /// `(module_short_name, ModuleDebugInfo)` on success, `None` if the
 /// file is malformed or missing required fields.
 fn parse_module_debug_json(path: &Path) -> Option<(String, ModuleDebugInfo)> {
+    parse_module_debug_json_with_address(path).map(|(_, name, info)| (name, info))
+}
+
+fn parse_module_debug_json_with_address(path: &Path) -> Option<(String, String, ModuleDebugInfo)> {
     let bytes = fs::read(path).ok()?;
     let raw: RawDebugInfo = serde_json::from_slice(&bytes).ok()?;
 
+    let module_address = raw.module_name.first().cloned().unwrap_or_default();
     let module_short_name = raw.module_name.get(1).cloned()?;
     let from_file_path = raw.from_file_path.clone().unwrap_or_default();
 
@@ -734,7 +798,8 @@ fn parse_module_debug_json(path: &Path) -> Option<(String, ModuleDebugInfo)> {
     })?;
 
     let source_path = resolve_source_path(path, &from_file_path, &module_short_name);
-    build_module(raw, &source_text, source_path)
+    let (_, info) = build_module(raw, &source_text, source_path)?;
+    Some((module_address, module_short_name, info))
 }
 
 /// Build a module's debug info from its parsed JSON and the text its byte
