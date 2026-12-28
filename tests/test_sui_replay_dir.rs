@@ -660,3 +660,217 @@ fn a_pinned_recording_id_makes_two_conversions_byte_identical() {
     // differ — which is what the pinned id is for.
     assert_ne!(convert(None), convert(None), "fresh ids should differ");
 }
+
+// ---- kept `--replay-dir` belongs to one `--node` ----
+//
+// MOCK JUSTIFICATION: `sui` is replaced by a small shell script first on
+// `PATH`. The real CLI fetches the transaction from the named node, which a
+// test cannot depend on. The script writes a committed trace, and varies the
+// recorded function name with `--node`, so a reused directory is visible in
+// the recording. Everything the recorder does with that output runs unmocked.
+
+#[cfg(unix)]
+mod replay_dir_cli {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+
+    const DIGEST: &str = "KeptDirNodeDigest";
+    const RECORDING_ID: &str = "019a4b9e-8d00-7abc-8def-0123456789ab";
+
+    fn manifest_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn computation_trace() -> PathBuf {
+        manifest_dir().join(
+            "test-programs/move/flow_test/traces/flow_test__flow_test__test_computation.json.zst",
+        )
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -e\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    struct Sandbox {
+        _root: tempfile::TempDir,
+        bin: PathBuf,
+        kept: PathBuf,
+        out: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let root = tempfile::TempDir::new().unwrap();
+            let bin = root.path().join("bin");
+            let kept = root.path().join("kept");
+            let out = root.path().join("out");
+            fs::create_dir_all(&bin).unwrap();
+            fs::create_dir_all(&kept).unwrap();
+            Sandbox {
+                _root: root,
+                bin,
+                kept,
+                out,
+            }
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            let path = format!(
+                "{}:{}",
+                self.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            Command::new(env!("CARGO_BIN_EXE_codetracer-move-recorder"))
+                .args(args)
+                .env("PATH", path)
+                .env_remove("CODETRACER_MOVE_RECORDER_DISABLED")
+                .output()
+                .expect("failed to run codetracer-move-recorder")
+        }
+    }
+
+    /// A `sui` whose replay writes the computation fixture on `mainnet` and a
+    /// one-frame trace naming `asked_on_testnet` on any other `--node`.
+    fn fake_sui(sandbox: &Sandbox) {
+        let testnet_trace = sandbox.bin.join("testnet.json.zst");
+        let text = concat!(
+            "{\"version\":3}\n",
+            "{\"OpenFrame\":{\"frame\":{\"frame_id\":1,\"function_name\":\"asked_on_testnet\",\"module\":{\"address\":\"0x2\",\"name\":\"coin\"},\"type_instantiation\":[],\"parameters\":[],\"return_types\":[],\"locals_types\":[],\"is_native\":false},\"gas_left\":1000}}\n",
+            "{\"CloseFrame\":{\"frame_id\":1,\"return_\":[],\"gas_left\":900}}\n",
+        );
+        let mut encoder = zstd::Encoder::new(fs::File::create(&testnet_trace).unwrap(), 1).unwrap();
+        std::io::Write::write_all(&mut encoder, text.as_bytes()).unwrap();
+        encoder.finish().unwrap();
+        write_script(
+            &sandbox.bin,
+            "sui",
+            &format!(
+                "case \"$1\" in\n\
+                 --version) echo 'sui 0.0.0-test'; exit 0 ;;\n\
+                 replay)\n\
+                   out=.; digest=; node=mainnet\n\
+                   while [ $# -gt 0 ]; do\n\
+                     case \"$1\" in\n\
+                       -o) out=\"$2\"; shift ;;\n\
+                       --digest) digest=\"$2\"; shift ;;\n\
+                       --node) node=\"$2\"; shift ;;\n\
+                     esac\n\
+                     shift\n\
+                   done\n\
+                   mkdir -p \"$out/$digest\"\n\
+                   if [ \"$node\" = mainnet ]; then\n\
+                     cp '{}' \"$out/$digest/trace.json.zst\"\n\
+                   else\n\
+                     cp '{}' \"$out/$digest/trace.json.zst\"\n\
+                   fi\n\
+                   exit 0 ;;\n\
+                 esac\nexit 2\n",
+                computation_trace().display(),
+                testnet_trace.display()
+            ),
+        );
+    }
+
+    fn container(out: &Path) -> PathBuf {
+        let cts: Vec<PathBuf> = fs::read_dir(out)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "ct"))
+            .collect();
+        assert_eq!(cts.len(), 1, "{cts:?}");
+        cts.into_iter().next().unwrap()
+    }
+
+    fn function_names(ct: &Path) -> Vec<String> {
+        let doc = codetracer_move_recorder::positions::container_positions(ct).unwrap();
+        doc["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["function"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn recording_holds_id(ct: &Path, id: &str) -> bool {
+        fs::read(ct)
+            .unwrap()
+            .windows(id.len())
+            .any(|w| w == id.as_bytes())
+    }
+
+    #[test]
+    fn a_kept_replay_dir_records_the_node_that_was_asked_for() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_sui(&sb);
+        fs::write(sb.kept.join("user-kept.txt"), b"keep me").unwrap();
+
+        let first = sb.run(&[
+            "replay",
+            "--digest",
+            DIGEST,
+            "--node",
+            "mainnet",
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--out-dir",
+            sb.out.to_str().unwrap(),
+        ]);
+        assert!(
+            first.status.success(),
+            "first replay should succeed; stderr: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let first_names = function_names(&container(&sb.out));
+        assert!(
+            first_names.iter().any(|n| n.ends_with("test_computation")),
+            "{first_names:?}"
+        );
+
+        let second_out = sb.kept.parent().unwrap().join("out-testnet");
+        fs::create_dir_all(&second_out).unwrap();
+        let second = sb.run(&[
+            "replay",
+            "--digest",
+            DIGEST,
+            "--node",
+            "testnet",
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--recording-id",
+            RECORDING_ID,
+            "--out-dir",
+            second_out.to_str().unwrap(),
+        ]);
+        assert!(
+            second.status.success(),
+            "replay of the same digest on another node should succeed; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let ct = container(&second_out);
+        let names = function_names(&ct);
+        assert!(
+            names.iter().any(|n| n.ends_with("asked_on_testnet")),
+            "the recording must be the transaction of the node that was asked for; {names:?}"
+        );
+        // CONTROL: the mainnet fixture's function must not be reused.
+        assert!(
+            !names.iter().any(|n| n.ends_with("test_computation")),
+            "kept mainnet artifacts were reused for --node testnet; {names:?}"
+        );
+        assert!(
+            recording_holds_id(&ct, RECORDING_ID),
+            "--recording-id must be written"
+        );
+        // CONTROL: a folder the user already had is left in place.
+        assert!(sb.kept.is_dir(), "the kept replay directory must remain");
+        assert_eq!(
+            fs::read(sb.kept.join("user-kept.txt")).unwrap(),
+            b"keep me",
+            "a file the user already had must not be deleted"
+        );
+    }
+}
