@@ -421,19 +421,190 @@ fn refuse_empty_trace(trace_file: &Path, trace_data: &[u8]) -> eyre::Result<()> 
     Ok(())
 }
 
+/// Module names declared in a Move source file.
+///
+/// Accepts both `module a::b {` and `module a::b;`.  Declarations that
+/// appear only inside comments or string literals are ignored.  A file
+/// may declare several modules.
+fn module_names_declared_in(source: &str) -> Vec<String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    let mut names = Vec::new();
+    while i < chars.len() {
+        i = skip_move_trivia(&chars, i);
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '"'
+            || (chars[i] == 'b' && i + 1 < chars.len() && chars[i + 1] == '"')
+            || (chars[i] == 'x' && i + 1 < chars.len() && chars[i + 1] == '"')
+        {
+            i = skip_move_string(&chars, i);
+            continue;
+        }
+        if is_move_ident_start(chars[i]) {
+            let start = i;
+            i += 1;
+            while i < chars.len() && is_move_ident_continue(chars[i]) {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            if ident == "module"
+                && let Some((name, next)) = parse_module_declaration_tail(&chars, i)
+            {
+                if !names.iter().any(|existing| existing == &name) {
+                    names.push(name);
+                }
+                i = next;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    names
+}
+
+fn is_move_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn is_move_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn skip_move_trivia(chars: &[char], mut i: usize) -> usize {
+    loop {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        return i;
+    }
+}
+
+fn skip_move_string(chars: &[char], mut i: usize) -> usize {
+    if i < chars.len() && (chars[i] == 'b' || chars[i] == 'x') {
+        i += 1;
+    }
+    if i >= chars.len() || chars[i] != '"' {
+        return i;
+    }
+    i += 1;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if chars[i] == '"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// After the `module` keyword: optional address, `::`, then the module name.
+fn parse_module_declaration_tail(chars: &[char], mut i: usize) -> Option<(String, usize)> {
+    i = skip_move_trivia(chars, i);
+    if i >= chars.len() {
+        return None;
+    }
+    if chars[i] == '0' && i + 1 < chars.len() && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
+        i += 2;
+        let hex_start = i;
+        while i < chars.len() && chars[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        if i == hex_start {
+            return None;
+        }
+    } else if is_move_ident_start(chars[i]) {
+        i += 1;
+        while i < chars.len() && is_move_ident_continue(chars[i]) {
+            i += 1;
+        }
+    } else {
+        return None;
+    }
+    i = skip_move_trivia(chars, i);
+    if i + 1 >= chars.len() || chars[i] != ':' || chars[i + 1] != ':' {
+        return None;
+    }
+    i += 2;
+    i = skip_move_trivia(chars, i);
+    if i >= chars.len() || !is_move_ident_start(chars[i]) {
+        return None;
+    }
+    let start = i;
+    i += 1;
+    while i < chars.len() && is_move_ident_continue(chars[i]) {
+        i += 1;
+    }
+    Some((chars[start..i].iter().collect(), i))
+}
+
+/// Module names from the compiler's `build/<pkg>/debug_info/<Module>.json`
+/// sidecars, used when the source file itself yields no declaration.
+fn module_names_from_compiler_output(package_root: &Path) -> Vec<String> {
+    let build_dir = package_root.join("build");
+    let Ok(packages) = fs::read_dir(&build_dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for pkg in packages.flatten() {
+        let info_dir = pkg.path().join("debug_info");
+        let Ok(entries) = fs::read_dir(info_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && !stem.is_empty()
+                && !names.iter().any(|existing| existing == stem)
+            {
+                names.push(stem.to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 /// Pick a trace file inside `traces_dir` to convert into a CodeTracer
 /// recording.  The Sui/Aptos toolchains emit one file per `#[test]`
-/// function (`<package|address>__<module>__<test>.json.zst`).  The
-/// source file stem is the module name; only traces whose module
-/// component equals that stem are candidates.
+/// function (`<package|address>__<module>__<test>.json.zst`).  Module
+/// names come from the source file's `module` declarations, or from the
+/// compiler's debug-info output when the file declares none.  The source
+/// file stem is not the module name.
 ///
-/// One matching test is recorded.  Several matching tests are refused
-/// and listed: the repository documents no rule for choosing among
-/// them.  No match is also an error, rather than falling back to
-/// whichever file sorts first.
+/// If only one trace exists, that file is used.  One matching test is
+/// recorded.  Several matching tests are refused and listed: the
+/// repository documents no rule for choosing among them.  No match
+/// among several traces is an error.
 ///
 /// Returns the selected trace file's path.
-fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBuf> {
+fn pick_trace_file(
+    traces_dir: &Path,
+    source_path: &Path,
+    package_root: &Path,
+) -> eyre::Result<PathBuf> {
     let mut candidates: Vec<PathBuf> = fs::read_dir(traces_dir)
         .wrap_err_with(|| format!("failed to read trace dir {}", traces_dir.display()))?
         .filter_map(|entry| entry.ok())
@@ -457,16 +628,27 @@ fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBu
     // — important for tests that compare results across invocations.
     candidates.sort();
 
-    let stem = source_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            eyre!(
-                "could not read a module name from source path {}",
-                source_path.display()
-            )
-        })?;
+    // A single trace cannot be the wrong module's file: there is nothing
+    // else to pick.  This also covers a source whose stem differs from
+    // the module (`demo.move` / `module p::math`).
+    if candidates.len() == 1 {
+        return Ok(candidates.remove(0));
+    }
+
+    let mut modules = fs::read_to_string(source_path)
+        .ok()
+        .map(|text| module_names_declared_in(&text))
+        .unwrap_or_default();
+    if modules.is_empty() {
+        modules = module_names_from_compiler_output(package_root);
+    }
+    if modules.is_empty() {
+        bail!(
+            "could not read a module name from {} or from compiler output under {}",
+            source_path.display(),
+            package_root.display()
+        );
+    }
 
     let matched: Vec<PathBuf> = candidates
         .into_iter()
@@ -474,15 +656,16 @@ fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBu
             p.file_name()
                 .and_then(|n| n.to_str())
                 .and_then(trace_file_module)
-                == Some(stem)
+                .is_some_and(|module| modules.iter().any(|wanted| wanted == module))
         })
         .collect();
 
+    let module_list = modules.join(", ");
     match matched.as_slice() {
         [only] => Ok(only.clone()),
         [] => {
             bail!(
-                "no Move trace for module `{stem}` in {}",
+                "no Move trace for module `{module_list}` in {}",
                 traces_dir.display()
             );
         }
@@ -493,7 +676,7 @@ fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBu
                 .collect::<Vec<_>>()
                 .join("\n  ");
             bail!(
-                "several traces match module `{stem}` in {}; list the one to record:\n  {listed}",
+                "several traces match module `{module_list}` in {}; list the one to record:\n  {listed}",
                 traces_dir.display()
             );
         }
@@ -550,7 +733,7 @@ fn record_from_move_source(
 
     let cli = detect_move_cli()?;
     let traces_dir = run_move_test_with_trace(&cli, &package_root)?;
-    let trace_file = pick_trace_file(&traces_dir, source)?;
+    let trace_file = pick_trace_file(&traces_dir, source, &package_root)?;
     eprintln!(
         "codetracer-move-recorder: converting trace {}",
         trace_file.display()
