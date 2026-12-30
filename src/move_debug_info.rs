@@ -48,6 +48,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use walkdir::WalkDir;
+
 use serde::Deserialize;
 
 /// Per-function debug info extracted from `<Module>.json`.
@@ -459,6 +461,244 @@ impl DebugInfo {
     pub fn module_count(&self) -> usize {
         self.modules.len() + self.by_package.len()
     }
+
+    /// Replace or insert a package-qualified module.  `--source-dir` uses
+    /// this to put a matched local source module under the storage id the
+    /// trace records.
+    pub fn insert_package_module(
+        &mut self,
+        package: &str,
+        module_name: &str,
+        info: ModuleDebugInfo,
+    ) {
+        self.by_package
+            .insert((normalize_address(package), module_name.to_string()), info);
+    }
+
+    /// Package-qualified modules currently loaded.
+    pub fn package_modules(&self) -> impl Iterator<Item = (&(String, String), &ModuleDebugInfo)> {
+        self.by_package.iter()
+    }
+}
+
+/// One module loaded from a local `build/` tree, with the address the
+/// build recorded (`0x0` before a first publish).
+#[derive(Debug, Clone)]
+pub struct SourceModule {
+    pub address: String,
+    pub name: String,
+    pub info: ModuleDebugInfo,
+    /// Compiled module bytes, when `bytecode_modules/<name>.mv` sits beside
+    /// the debug info.  Used to compare instruction positions with the
+    /// disassembly `sui replay` writes.
+    pub bytecode: Option<PathBuf>,
+    /// The debug-info file the module was read from.
+    pub debug_info: PathBuf,
+}
+
+impl SourceModule {
+    /// How a warning names this module: its address as built, its name
+    /// and its source file.
+    pub fn describe(&self) -> String {
+        let file = self
+            .info
+            .source_path
+            .as_deref()
+            .map_or_else(|| "?".to_string(), |p| p.display().to_string());
+        format!(
+            "0x{}::{} ({file}, built at {})",
+            self.address,
+            self.name,
+            self.debug_info.display()
+        )
+    }
+}
+
+/// What two compilations of a module must share to be the same code: the
+/// function table (in definition order, by name), each function's
+/// instruction at every position, and the constant pool.  Read from a
+/// Move disassembly.  Local and parameter names are set aside, because the
+/// chain's bytecode keeps none (`sui replay` prints `Arg0`, `loc0`), and so
+/// is the module's own address, which a first publish changes from `0x0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BytecodeShape {
+    /// `(function name, instructions by position)` in definition order.
+    pub functions: Vec<(String, Vec<String>)>,
+    /// The constant pool's lines, in order.
+    pub constants: Vec<String>,
+}
+
+impl BytecodeShape {
+    /// Parse what `sui move disassemble` prints and what `sui replay`
+    /// writes as `bytecode/<module>.mvb`.  `None` when the text holds no
+    /// module.
+    pub fn of_disassembly(text: &str) -> Option<Self> {
+        let mut functions: Vec<(String, Vec<String>)> = Vec::new();
+        let mut constants = Vec::new();
+        let mut saw_module = false;
+        let mut in_constants = false;
+        for raw in text.lines() {
+            let line = raw.trim_end();
+            if line.starts_with("module ") {
+                saw_module = true;
+                continue;
+            }
+            if line.starts_with("Constants [") {
+                in_constants = true;
+                continue;
+            }
+            if in_constants {
+                if line.trim_start().starts_with(']') {
+                    in_constants = false;
+                } else if !line.trim().is_empty() {
+                    constants.push(line.trim().to_string());
+                }
+                continue;
+            }
+            if !line.starts_with(char::is_whitespace) {
+                if let Some(name) = disassembly_function_name(line) {
+                    functions.push((name, Vec::new()));
+                }
+                continue;
+            }
+            let body = line.trim_start();
+            let Some((pc, instruction)) = body.split_once(": ") else {
+                continue;
+            };
+            let Ok(pc) = pc.parse::<usize>() else {
+                continue;
+            };
+            let Some((_, code)) = functions.last_mut() else {
+                continue;
+            };
+            if pc != code.len() {
+                return None;
+            }
+            code.push(without_local_name(instruction));
+        }
+        saw_module.then_some(Self {
+            functions,
+            constants,
+        })
+    }
+}
+
+/// The function a disassembly header line declares (`public run(Arg0: u64)
+/// {`, `native fun emit<T>(…);`, `entry public(package) f(…): u64 {`).
+fn disassembly_function_name(line: &str) -> Option<String> {
+    if !(line.ends_with('{') || line.ends_with(';')) || !line.contains('(') {
+        return None;
+    }
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start();
+        let next = [
+            "native ",
+            "public(package) ",
+            "public(friend) ",
+            "public ",
+            "entry ",
+            "macro ",
+        ]
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix));
+        match next {
+            Some(after) => rest = after,
+            None => {
+                rest = trimmed;
+                break;
+            }
+        }
+    }
+    let end = rest.find(['(', '<'])?;
+    let name = &rest[..end];
+    if name.is_empty()
+        || ["struct", "enum", "use", "module", "friend"].contains(&name)
+        || name.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// `CopyLoc[1](i#1#0: u64)` and `CopyLoc[1](loc0: u64)` are the same
+/// instruction: keep the operand index and the type, drop the name.
+fn without_local_name(instruction: &str) -> String {
+    let is_local_op = [
+        "MoveLoc[",
+        "CopyLoc[",
+        "StLoc[",
+        "ImmBorrowLoc[",
+        "MutBorrowLoc[",
+    ]
+    .iter()
+    .any(|op| instruction.starts_with(op));
+    if let (true, Some(open), Some(colon)) =
+        (is_local_op, instruction.find("]("), instruction.rfind(": "))
+        && colon > open
+    {
+        return format!("{}({}", &instruction[..open + 1], &instruction[colon + 2..]);
+    }
+    instruction.to_string()
+}
+
+/// Load every local package module under `search_dirs`.
+pub fn source_modules_from_dirs(search_dirs: &[PathBuf]) -> Vec<SourceModule> {
+    let mut modules = Vec::new();
+    for dir in search_dirs {
+        if dir.is_dir() {
+            collect_source_modules(dir, &mut modules);
+        }
+    }
+    modules
+}
+
+fn collect_source_modules(dir: &Path, modules: &mut Vec<SourceModule>) {
+    let mut build_dirs = Vec::new();
+    if dir.join("build").is_dir() {
+        build_dirs.push(dir.join("build"));
+    }
+    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_dir() && entry.file_name() == "build" {
+            let path = entry.path().to_path_buf();
+            if !build_dirs.iter().any(|seen| seen == &path) {
+                build_dirs.push(path);
+            }
+        }
+    }
+    for build_dir in build_dirs {
+        let Ok(packages) = fs::read_dir(&build_dir) else {
+            continue;
+        };
+        for pkg in packages.flatten() {
+            let info_dir = pkg.path().join("debug_info");
+            if !info_dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&info_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Some((address, name, info)) = parse_module_debug_json_with_address(&path) {
+                    let bytecode = info_dir
+                        .parent()
+                        .map(|pkg| pkg.join("bytecode_modules").join(format!("{name}.mv")))
+                        .filter(|path| path.is_file());
+                    modules.push(SourceModule {
+                        address,
+                        name,
+                        info,
+                        bytecode,
+                        debug_info: path.clone(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Parse one `bytecode/<module>.json` from a `sui replay` directory
@@ -704,9 +944,14 @@ fn strip_label(line: &str) -> &str {
 /// `(module_short_name, ModuleDebugInfo)` on success, `None` if the
 /// file is malformed or missing required fields.
 fn parse_module_debug_json(path: &Path) -> Option<(String, ModuleDebugInfo)> {
+    parse_module_debug_json_with_address(path).map(|(_, name, info)| (name, info))
+}
+
+fn parse_module_debug_json_with_address(path: &Path) -> Option<(String, String, ModuleDebugInfo)> {
     let bytes = fs::read(path).ok()?;
     let raw: RawDebugInfo = serde_json::from_slice(&bytes).ok()?;
 
+    let module_address = raw.module_name.first().cloned().unwrap_or_default();
     let module_short_name = raw.module_name.get(1).cloned()?;
     let from_file_path = raw.from_file_path.clone().unwrap_or_default();
 
@@ -734,7 +979,8 @@ fn parse_module_debug_json(path: &Path) -> Option<(String, ModuleDebugInfo)> {
     })?;
 
     let source_path = resolve_source_path(path, &from_file_path, &module_short_name);
-    build_module(raw, &source_text, source_path)
+    let (_, info) = build_module(raw, &source_text, source_path)?;
+    Some((module_address, module_short_name, info))
 }
 
 /// Build a module's debug info from its parsed JSON and the text its byte

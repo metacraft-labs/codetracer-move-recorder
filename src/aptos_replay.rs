@@ -35,7 +35,11 @@
 //! [`DebugInfo::from_aptos_replay_dir`], which refuses a map that is not
 //! bound to the bytes and texts beside it.  With
 //! `--replay-dir` the directory is kept and reused: an existing trace is not
-//! replayed again and existing modules are not fetched again.
+//! replayed again and existing modules are not fetched again.  The kept
+//! folder records the network, transaction and version in `replay.json`;
+//! a mismatch is refused.  A trace left by a failed replay is marked
+//! `trace.json.failed` and is not converted unless `--convert-divergent-trace`
+//! is given.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -78,6 +82,8 @@ pub struct AptosReplayConfig {
     pub recording_id: Option<String>,
     /// Output directory for CodeTracer trace files.
     pub out_dir: PathBuf,
+    /// Convert a trace left by a failed replay instead of refusing it.
+    pub convert_divergent_trace: bool,
 }
 
 impl AptosReplayConfig {
@@ -92,6 +98,7 @@ impl AptosReplayConfig {
             max_trace_bytes: DEFAULT_MAX_TRACE_BYTES,
             recording_id: None,
             out_dir: PathBuf::from("./ct-traces/"),
+            convert_divergent_trace: false,
         }
     }
 }
@@ -136,9 +143,69 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
     };
 
     let trace_file = dir.join("trace.json");
-    if !trace_file.is_file() {
-        run_aptos_replay(config, &trace_file, &dir)?;
-    }
+    let identity = replay::ReplayIdentity {
+        network: config.network.clone(),
+        transaction: config.txn_version.to_string(),
+        version: config.txn_version.to_string(),
+    };
+    let reuse_modules = if config.convert_divergent_trace
+        && replay::failed_mark_identity(&dir)?.is_some()
+        && trace_file.is_file()
+    {
+        let marked = replay::failed_mark_identity(&dir)?.expect("mark was present");
+        if marked != identity {
+            bail!(
+                "the failed trace in {} belongs to network={} transaction={} version={}, \
+                 but --convert-divergent-trace asked for network={} transaction={} version={}",
+                dir.display(),
+                marked.network,
+                marked.transaction,
+                marked.version,
+                identity.network,
+                identity.transaction,
+                identity.version
+            );
+        }
+        eprintln!(
+            "[codetracer-move-recorder] converting the divergent trace left by a failed replay \
+             ({})",
+            trace_file.display()
+        );
+        true
+    } else if replay::kept_run_is_complete(&dir) && trace_file.is_file() {
+        replay::check_kept_identity(&dir, &identity)?;
+        true
+    } else if replay::kept_run_is_complete(&dir)
+        && dir.join(replay::REPLAY_IDENTITY_FILE).is_file()
+        && !trace_file.is_file()
+    {
+        // Modules cached beside a finished identity must not be reused for
+        // another transaction once the trace itself is gone.
+        replay::check_kept_identity(&dir, &identity)?;
+        replay::write_in_progress(&dir, &identity)?;
+        if let Err(err) = run_aptos_replay(config, &trace_file, &dir) {
+            if trace_file.is_file() {
+                replay::write_failed_mark(&dir, &identity)?;
+            }
+            return Err(err);
+        }
+        if config.replay_dir.is_some() {
+            replay::write_kept_identity(&dir, &identity)?;
+        }
+        true
+    } else {
+        replay::write_in_progress(&dir, &identity)?;
+        if let Err(err) = run_aptos_replay(config, &trace_file, &dir) {
+            if trace_file.is_file() {
+                replay::write_failed_mark(&dir, &identity)?;
+            }
+            return Err(err);
+        }
+        if config.replay_dir.is_some() {
+            replay::write_kept_identity(&dir, &identity)?;
+        }
+        false
+    };
 
     let modules = executed_modules(&replay::read_trace_file(&trace_file)?)?;
     let rest = rest_base_url(&config.network);
@@ -149,7 +216,7 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
     for (address, module) in &modules {
         let bytecode_dir = dir.join(format!("0x{address}")).join("bytecode");
         let mv = bytecode_dir.join(format!("{module}.mv"));
-        if !mv.is_file() {
+        if !reuse_modules || !mv.is_file() {
             fs::create_dir_all(&bytecode_dir)?;
             let bytes = fetch_module_bytecode(
                 &rest,
@@ -160,17 +227,19 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
             )?;
             fs::write(&mv, bytes).wrap_err_with(|| format!("Failed to write {}", mv.display()))?;
         }
-        if !bytecode_dir.join(format!("{module}.mv.masm")).is_file() {
+        if !reuse_modules || !bytecode_dir.join(format!("{module}.mv.masm")).is_file() {
             disassemble(&config.aptos_cli, &mv, &bytecode_dir)?;
         }
     }
 
-    convert_aptos_replay_dir_bounded(
+    let conversion = convert_aptos_replay_dir_bounded(
         &dir,
         &config.out_dir,
         config.max_trace_bytes,
         config.recording_id.as_deref(),
-    )
+    )?;
+    replay::clear_run_marks(&dir);
+    Ok(conversion)
 }
 
 /// Convert an Aptos replay directory (see the module docs for its layout;

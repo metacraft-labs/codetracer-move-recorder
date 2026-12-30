@@ -9,11 +9,35 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eyre::{Result, WrapErr, bail, eyre};
+use serde::{Deserialize, Serialize};
 
 use crate::converter;
-use crate::move_debug_info::{DebugInfo, ReplayModuleRejection};
+use crate::move_debug_info::{self, DebugInfo, ReplayModuleRejection};
 use crate::move_types::TraceEvent;
 use crate::source_lookup::SourceLookup;
+
+/// Identity of the transaction a kept `--replay-dir` holds.  Written
+/// beside the artifacts so a later run can refuse a different network,
+/// transaction or version instead of converting the wrong trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayIdentity {
+    pub network: String,
+    pub transaction: String,
+    pub version: String,
+}
+
+/// File name of [`ReplayIdentity`] beside a kept replay's artifacts.
+pub const REPLAY_IDENTITY_FILE: &str = "replay.json";
+
+/// Mark left beside the trace when a replay wrote a trace and then
+/// failed, so the next run does not convert that rejected file.  The
+/// file holds the [`ReplayIdentity`] of the run that failed.
+pub const FAILED_TRACE_MARK: &str = "trace.json.failed";
+
+/// Mark written before the chain tool starts and removed only after the
+/// kept artifacts are complete.  An interrupted run leaves this file, so
+/// the next run does not treat the folder as an older complete replay.
+pub const IN_PROGRESS_MARK: &str = "replay.in-progress";
 
 /// Configuration for replaying a transaction.
 ///
@@ -70,11 +94,28 @@ impl ReplayConfig {
 /// 3. Locate source code via `SourceLookup`
 /// 4. Decompress and convert using `convert_trace()`
 pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
+    // The digest names a folder below the replay directory: a Sui digest is
+    // base58, so anything else (`..`, `/`) is refused before it is a path.
+    if config.digest.is_empty() || !config.digest.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!(
+            "--digest {:?} is not a transaction digest (base58 letters and digits)",
+            config.digest
+        );
+    }
     // Step 1: Run sui replay, unless the kept replay directory already
     // holds this transaction.  A scratch directory is removed when
     // `_scratch` drops, after the trace has been converted.
     let (base, _scratch) = match &config.replay_dir {
-        Some(dir) => (dir.clone(), None),
+        Some(dir) => {
+            fs::create_dir_all(dir)
+                .wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
+            // Absolute, because `sui replay` runs with this directory as
+            // its working directory and is handed `-o` of the same path.
+            // A relative `--replay-dir` would otherwise be applied twice.
+            let dir = fs::canonicalize(dir)
+                .wrap_err_with(|| format!("Failed to resolve {}", dir.display()))?;
+            (dir, None)
+        }
         None => {
             let scratch = tempfile::Builder::new()
                 .prefix(&format!("sui-replay-{}-", config.digest))
@@ -84,17 +125,43 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
         }
     };
     let tx_dir = base.join(&config.digest);
-    if !tx_dir.join("trace.json.zst").is_file() {
-        run_sui_replay(&config.node, &config.digest, &base)?;
+    let identity = ReplayIdentity {
+        network: config.node.clone(),
+        transaction: config.digest.clone(),
+        version: config.digest.clone(),
+    };
+    let have_trace = tx_dir.join("trace.json.zst").is_file() || tx_dir.join("trace.json").is_file();
+    if kept_run_is_complete(&tx_dir) && have_trace {
+        check_kept_identity(&tx_dir, &identity)?;
+    } else {
+        fs::create_dir_all(&tx_dir)
+            .wrap_err_with(|| format!("Failed to create {}", tx_dir.display()))?;
+        write_in_progress(&tx_dir, &identity)?;
+        if let Err(err) = run_sui_replay(&config.node, &config.digest, &base) {
+            if have_trace_in(&tx_dir) {
+                write_failed_mark(&tx_dir, &identity)?;
+            }
+            return Err(err);
+        }
+        write_kept_identity(&tx_dir, &identity)?;
     }
 
     // Step 2: With explicit Move sources, convert against them (the
     // local-development workflow); otherwise convert against the
     // disassembly and debug info `sui replay` wrote for every package.
-    match &config.source_dir {
+    // Both paths share the same size bound, empty-trace refusal and
+    // recording id.
+    let converted = match &config.source_dir {
         Some(dir) => {
-            let trace_file = find_trace_file(&tx_dir)?;
-            replay_from_existing_trace(&trace_file, std::slice::from_ref(dir), &config.out_dir)
+            let trace_file = tx_dir.join("trace.json.zst");
+            replay_from_existing_trace_bounded(
+                &trace_file,
+                std::slice::from_ref(dir),
+                &config.out_dir,
+                config.max_trace_bytes,
+                config.recording_id.as_deref(),
+                Some(&tx_dir),
+            )
         }
         None => convert_sui_replay_dir_bounded(
             &tx_dir,
@@ -103,7 +170,126 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
             config.recording_id.as_deref(),
         )
         .map(|_| ()),
+    };
+    converted?;
+    warn_if_forked(&tx_dir);
+    clear_run_marks(&tx_dir);
+    Ok(())
+}
+
+/// `sui replay` exits 0 when its re-execution's effects differ from the
+/// chain's, and writes `forked_transaction_effects…` beside the trace.
+/// The recording then shows what the replay computed, not what the chain
+/// recorded, so say so.
+fn warn_if_forked(tx_dir: &Path) {
+    let forked = fs::read_dir(tx_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("forked_transaction_effects")
+        });
+    if forked {
+        eprintln!(
+            "[codetracer-move-recorder] warning: `sui replay` computed effects that differ \
+             from the chain's (forked_transaction_effects in {}); the recording shows the \
+             replay's execution",
+            tx_dir.display()
+        );
     }
+}
+
+/// Compare a kept folder's identity with the transaction that was asked
+/// for.  A folder that has no identity file is accepted with a warning.
+pub fn check_kept_identity(dir: &Path, asked: &ReplayIdentity) -> Result<()> {
+    let path = dir.join(REPLAY_IDENTITY_FILE);
+    if !path.is_file() {
+        eprintln!(
+            "[codetracer-move-recorder] warning: {} has no {REPLAY_IDENTITY_FILE}; \
+             reusing the kept artifacts without checking network, transaction and version",
+            dir.display()
+        );
+        return Ok(());
+    }
+    let text =
+        fs::read_to_string(&path).wrap_err_with(|| format!("Failed to read {}", path.display()))?;
+    let kept: ReplayIdentity = serde_json::from_str(&text)
+        .wrap_err_with(|| format!("{} is not a replay identity", path.display()))?;
+    if kept != *asked {
+        bail!(
+            "kept replay directory {} holds network={} transaction={} version={}, \
+             but this run asked for network={} transaction={} version={}",
+            dir.display(),
+            kept.network,
+            kept.transaction,
+            kept.version,
+            asked.network,
+            asked.transaction,
+            asked.version
+        );
+    }
+    Ok(())
+}
+
+fn have_trace_in(dir: &Path) -> bool {
+    dir.join("trace.json.zst").is_file() || dir.join("trace.json").is_file()
+}
+
+/// A kept folder is complete when no in-progress or failed mark remains.
+pub fn kept_run_is_complete(dir: &Path) -> bool {
+    !dir.join(IN_PROGRESS_MARK).is_file() && !dir.join(FAILED_TRACE_MARK).is_file()
+}
+
+/// Write the in-progress mark, holding the identity of this run.
+pub fn write_in_progress(dir: &Path, identity: &ReplayIdentity) -> Result<()> {
+    fs::create_dir_all(dir).wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
+    let path = dir.join(IN_PROGRESS_MARK);
+    let text =
+        serde_json::to_string_pretty(identity).wrap_err("Failed to encode replay identity")?;
+    fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
+}
+
+/// Record that this run failed after the chain tool wrote a trace.
+pub fn write_failed_mark(dir: &Path, identity: &ReplayIdentity) -> Result<()> {
+    let path = dir.join(FAILED_TRACE_MARK);
+    let text =
+        serde_json::to_string_pretty(identity).wrap_err("Failed to encode replay identity")?;
+    fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
+}
+
+/// Remove the in-progress and failed marks after a successful run.
+pub fn clear_run_marks(dir: &Path) {
+    let _ = fs::remove_file(dir.join(IN_PROGRESS_MARK));
+    let _ = fs::remove_file(dir.join(FAILED_TRACE_MARK));
+}
+
+/// The identity stored in a failed-trace mark, when the mark is present.
+pub fn failed_mark_identity(dir: &Path) -> Result<Option<ReplayIdentity>> {
+    let path = dir.join(FAILED_TRACE_MARK);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        fs::read_to_string(&path).wrap_err_with(|| format!("Failed to read {}", path.display()))?;
+    let identity: ReplayIdentity = serde_json::from_str(&text).wrap_err_with(|| {
+        format!(
+            "{} does not record the transaction of the failed run",
+            path.display()
+        )
+    })?;
+    Ok(Some(identity))
+}
+
+/// Write [`ReplayIdentity`] beside the artifacts in `dir`.
+pub fn write_kept_identity(dir: &Path, identity: &ReplayIdentity) -> Result<()> {
+    fs::create_dir_all(dir).wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
+    let path = dir.join(REPLAY_IDENTITY_FILE);
+    let text =
+        serde_json::to_string_pretty(identity).wrap_err("Failed to encode replay identity")?;
+    fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
 }
 
 /// What converting a `sui replay` directory loaded and refused.
@@ -305,11 +491,18 @@ fn first_frame_source(trace_data: &[u8], debug_info: &DebugInfo) -> Option<PathB
         .skip(1)
         .filter_map(|line| serde_json::from_str::<TraceEvent>(line).ok())
         .find_map(|event| match event {
-            TraceEvent::OpenFrame { frame, .. } => Some(
-                debug_info
-                    .module_source_path(&frame.version_id, &frame.module.name)?
-                    .to_path_buf(),
-            ),
+            TraceEvent::OpenFrame { frame, .. } => {
+                let package = if frame.version_id.is_empty() {
+                    frame.module.address.as_str()
+                } else {
+                    frame.version_id.as_str()
+                };
+                Some(
+                    debug_info
+                        .module_source_path(package, &frame.module.name)?
+                        .to_path_buf(),
+                )
+            }
             _ => None,
         })
 }
@@ -343,42 +536,189 @@ pub fn replay_from_existing_trace(
     search_dirs: &[PathBuf],
     out_dir: &Path,
 ) -> Result<()> {
-    let trace_data = read_trace_file(trace_file)?;
+    replay_from_existing_trace_bounded(
+        trace_file,
+        search_dirs,
+        out_dir,
+        DEFAULT_MAX_TRACE_BYTES,
+        None,
+        None,
+    )
+}
 
-    // Discover source files.
-    let source_lookup = SourceLookup::new(search_dirs.to_vec());
-    let source_map = source_lookup.build_source_map();
+/// [`replay_from_existing_trace`] with the same size bound and recording id
+/// the disassembly path uses.  `replay_dir` is the directory `sui replay`
+/// wrote for this transaction; its bytecode is what a local module must
+/// match before its source is used.
+pub fn replay_from_existing_trace_bounded(
+    trace_file: &Path,
+    search_dirs: &[PathBuf],
+    out_dir: &Path,
+    max_trace_bytes: u64,
+    recording_id: Option<&str>,
+    replay_dir: Option<&Path>,
+) -> Result<()> {
+    convert_replay_trace(
+        trace_file,
+        out_dir,
+        max_trace_bytes,
+        recording_id,
+        || bind_source_dir(search_dirs, replay_dir),
+        converter::ConverterOptions::default(),
+        "transaction.mvb",
+    )
+    .map(|_| ())
+}
 
-    // Determine source path: try to find any .move file in the search dirs,
-    // otherwise fall back to a generic name.
-    let source_path = source_lookup
-        .resolve("main")
-        .or_else(|| {
-            // Try to find any .move file
-            search_dirs.iter().find_map(|dir| {
-                if dir.exists() {
-                    walkdir::WalkDir::new(dir)
-                        .into_iter()
-                        .filter_map(|e| e.ok())
-                        .find(|e| e.path().extension().is_some_and(|ext| ext == "move"))
-                        .map(|e| e.path().to_path_buf())
-                } else {
-                    None
-                }
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("transaction.move"));
+/// Load the disassembly `sui replay` wrote, then overlay a local source
+/// module only when its bytecode is the bytecode that ran.
+///
+/// A first publish still says `0x0` in the build folder and an upgrade's
+/// `version_id` is a new storage id, so addresses cannot decide.  A local
+/// module is accepted for a replayed one when the names are equal and the
+/// two disassemblies have the same function table (index and name) and the
+/// same instruction at every position: the local `.mv` is disassembled
+/// with `sui move disassemble` and compared with the `.mvb` `sui replay`
+/// wrote, local names set aside (the chain's bytecode keeps none).
+///
+/// When two local modules fit one replayed module, neither is used: the
+/// source is not certain, and both are named.  A module no local source
+/// fits stays on its disassembly, and is named when a local module of
+/// that name exists.
+fn bind_source_dir(
+    search_dirs: &[PathBuf],
+    replay_dir: Option<&Path>,
+) -> Result<(DebugInfo, Vec<ReplayModuleRejection>)> {
+    let Some(replay_dir) = replay_dir.filter(|dir| dir.is_dir()) else {
+        // Without the replay's bytecode nothing can be proved to be the
+        // code that ran, so no local source is used.
+        eprintln!(
+            "[codetracer-move-recorder] warning: no `sui replay` folder to compare the \
+             sources with; no step is placed on a local source"
+        );
+        return Ok((DebugInfo::empty(), Vec::new()));
+    };
+    let (mut debug, rejected) = DebugInfo::from_sui_replay_dir(replay_dir).wrap_err_with(|| {
+        format!(
+            "Failed to read the replay disassembly in {}",
+            replay_dir.display()
+        )
+    })?;
+    let sources = move_debug_info::source_modules_from_dirs(search_dirs);
+    let replayed: Vec<(String, String)> = debug
+        .package_modules()
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut local_shapes: std::collections::HashMap<
+        PathBuf,
+        Option<move_debug_info::BytecodeShape>,
+    > = std::collections::HashMap::new();
+    let mut matched = Vec::new();
+    for (package, name) in replayed {
+        let same_name: Vec<_> = sources.iter().filter(|s| s.name == name).collect();
+        if same_name.is_empty() {
+            continue;
+        }
+        let mvb = replay_dir
+            .join(format!("0x{package}"))
+            .join("bytecode")
+            .join(format!("{name}.mvb"));
+        let Some(replay_shape) = fs::read_to_string(&mvb)
+            .ok()
+            .and_then(|text| move_debug_info::BytecodeShape::of_disassembly(&text))
+        else {
+            eprintln!(
+                "[codetracer-move-recorder] warning: 0x{package}::{name}: {} is missing or \
+                 unreadable, so no local source can be checked against it; recording its \
+                 disassembly",
+                mvb.display()
+            );
+            continue;
+        };
+        let mut fits = Vec::new();
+        for source in &same_name {
+            let Some(mv) = &source.bytecode else {
+                eprintln!(
+                    "[codetracer-move-recorder] warning: 0x{package}::{name}: {} has no \
+                     compiled module beside it to compare with the bytecode that ran; not used",
+                    source.describe()
+                );
+                continue;
+            };
+            let shape = local_shapes
+                .entry(mv.clone())
+                .or_insert_with(|| disassemble_local_module(mv))
+                .clone();
+            match shape {
+                None => eprintln!(
+                    "[codetracer-move-recorder] warning: 0x{package}::{name}: `sui move \
+                     disassemble {}` failed; {} not used",
+                    mv.display(),
+                    source.describe()
+                ),
+                Some(shape) if shape == replay_shape => fits.push(*source),
+                Some(_) => eprintln!(
+                    "[codetracer-move-recorder] warning: 0x{package}::{name}: {} is not the \
+                     bytecode that ran (function table or instructions differ); recording its \
+                     disassembly",
+                    source.describe()
+                ),
+            }
+        }
+        match fits.as_slice() {
+            [] => {}
+            [only] => {
+                debug.insert_package_module(&package, &name, only.info.clone());
+                matched.push(format!("0x{package}::{name}"));
+            }
+            several => {
+                let names: Vec<String> = several.iter().map(|s| s.describe()).collect();
+                eprintln!(
+                    "[codetracer-move-recorder] warning: 0x{package}::{name}: the source is not \
+                     certain, {} local modules equal the bytecode that ran: {}; recording its \
+                     disassembly",
+                    several.len(),
+                    names.join(", ")
+                );
+            }
+        }
+    }
+    if matched.is_empty() {
+        eprintln!(
+            "[codetracer-move-recorder] warning: --source-dir matched no module that ran; \
+             recording the disassembly"
+        );
+    } else {
+        eprintln!(
+            "[codetracer-move-recorder] --source-dir: on local sources: {}",
+            matched.join(", ")
+        );
+    }
+    Ok((debug, rejected))
+}
 
-    // Create output directory.
-    fs::create_dir_all(out_dir)
-        .wrap_err_with(|| format!("Failed to create output directory: {}", out_dir.display()))?;
-
-    // Convert the trace.
-    converter::convert_trace(&trace_data, &source_map, &source_path, out_dir)?;
-
-    eprintln!("Trace files written to {}", out_dir.display());
-
-    Ok(())
+/// The bytecode shape of a locally compiled module, from `sui move
+/// disassemble`; `None` when `sui` cannot disassemble it.
+fn disassemble_local_module(mv: &Path) -> Option<move_debug_info::BytecodeShape> {
+    // A copy alone in a scratch folder, so the disassembler finds no source
+    // map beside it and names locals and type parameters as it does for
+    // the chain's bytecode (`Arg0`, `loc0`, `Ty0`).
+    let scratch = tempfile::Builder::new()
+        .prefix("move-disassemble-")
+        .tempdir()
+        .ok()?;
+    let alone = scratch.path().join(mv.file_name()?);
+    fs::copy(mv, &alone).ok()?;
+    let output = Command::new("sui")
+        .args(["move", "disassemble"])
+        .arg(&alone)
+        .current_dir(scratch.path())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    move_debug_info::BytecodeShape::of_disassembly(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Run `sui replay --trace --digest <DIGEST> --node <NODE> -o <OUT>`, which
@@ -398,7 +738,18 @@ fn run_sui_replay(node: &str, digest: &str, out: &Path) -> Result<()> {
     fs::create_dir_all(out)
         .wrap_err_with(|| format!("Failed to create replay directory: {}", out.display()))?;
     let output = Command::new("sui")
-        .args(["replay", "--trace", "--digest", digest, "--node", node])
+        // `--overwrite`: a folder reached here is never reused (it is
+        // marked unfinished or failed, or holds no trace), and `sui`
+        // refuses to write over artifacts a previous run left.
+        .args([
+            "replay",
+            "--trace",
+            "--overwrite",
+            "--digest",
+            digest,
+            "--node",
+            node,
+        ])
         .arg("-o")
         .arg(out)
         .current_dir(out)

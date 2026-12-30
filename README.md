@@ -47,6 +47,21 @@ Replay an on-chain Sui transaction (requires the `sui` CLI in `$PATH`):
 codetracer-move-recorder replay --digest <DIGEST> --out-dir <dir>
 ```
 
+`--replay-dir <dir>` keeps `sui replay`'s artifacts under
+`<dir>/<DIGEST>/`, with `replay.json` naming the network and transaction
+they belong to; a later run for the same digest converts them without
+replaying again and refuses them for another network. A run that was
+interrupted or failed leaves a mark there, and the next run replays again.
+
+`--source-dir <dir>` places steps on your own Move sources. A module's
+source is used only when its compiled module (`build/<pkg>/bytecode_modules/
+<module>.mv`, disassembled with `sui move disassemble`) has the same
+functions and the same instruction at every position as the bytecode that
+ran, so a first publish (built at `0x0`) and an upgrade match, and stale or
+other versions' sources do not. Every other module stays on its
+disassembly, and the recorder names the modules it could not match. When
+two local modules match, neither is used and both are named.
+
 Replay an on-chain Aptos transaction (requires an Aptos CLI with
 `move replay --trace`, as `aptos` on `$PATH` or given with `--aptos-cli`):
 
@@ -56,7 +71,11 @@ codetracer-move-recorder aptos-replay --txn-version <VERSION> --network mainnet 
 ```
 
 The bundle names each module's disassembly relative to the replay directory
-(`0x<address>/bytecode/<module>.mv.masm`); keep it with `--replay-dir`. The
+(`0x<address>/bytecode/<module>.mv.masm`); keep it with `--replay-dir`, which
+also records `replay.json` (network, version) and refuses another network or
+version. A trace left by a failed replay is not reused; pass
+`--convert-divergent-trace` to convert that trace of the same version on
+purpose. The
 public fullnodes rate-limit anonymous clients; `--node-api-key` (or
 `APTOS_NODE_API_KEY`) lifts the limit.
 

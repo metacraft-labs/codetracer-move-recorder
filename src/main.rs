@@ -202,6 +202,12 @@ enum Commands {
         #[arg(long)]
         replay_dir: Option<PathBuf>,
 
+        /// Convert a trace left by a failed `aptos move replay` instead of
+        /// replaying again.  Without this flag that leftover trace is marked
+        /// and is not reused.
+        #[arg(long)]
+        convert_divergent_trace: bool,
+
         /// Refuse a trace larger than this many bytes (`TRACE-TOO-LARGE`).
         #[arg(long, default_value_t = replay::DEFAULT_MAX_TRACE_BYTES)]
         max_trace_bytes: u64,
@@ -312,7 +318,7 @@ fn detect_move_cli() -> eyre::Result<String> {
     bail!(
         "no Move toolchain on PATH (need `sui` or `aptos` to run `move test --trace`). \
          Override with the CODETRACER_MOVE_CLI environment variable."
-    )
+    );
 }
 
 /// Minimal which-style PATH probe.  Returns the first PATH entry that
@@ -641,6 +647,7 @@ fn main() -> eyre::Result<()> {
             replay_dir,
             max_trace_bytes,
             recording_id,
+            convert_divergent_trace,
             out_dir,
         } => {
             if recording_disabled() {
@@ -661,6 +668,7 @@ fn main() -> eyre::Result<()> {
                 max_trace_bytes,
                 recording_id,
                 out_dir,
+                convert_divergent_trace,
             };
 
             let conversion = aptos_replay::aptos_replay_transaction(&config)?;

@@ -52,6 +52,11 @@
             # when a tool is missing, so the shell provides both.
             pkgs.python3
             pkgs.ruby
+            # `sui start --with-indexer` runs its own PostgreSQL (`initdb`,
+            # `postgres` from PATH). tests/test_sui_local_node.rs starts such
+            # a node, because `sui replay` reads a local network through its
+            # GraphQL service, which needs the indexer.
+            (pkgs.lib.getBin pkgs.postgresql)
           ];
 
           # A prefix holding both zstd.h and libzstd, for reprobuild's path
