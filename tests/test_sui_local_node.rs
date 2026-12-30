@@ -517,6 +517,43 @@ fn folded(lines: impl Iterator<Item = i64>) -> Vec<i64> {
     out
 }
 
+/// The text of each step of `functions`, read where the recording names it
+/// (a relative path is relative to the replay folder `base`), before the
+/// originals are put out of reach: `(path, line, text)`.
+fn step_lines(rec: &Recording, base: &Path, functions: &[&str]) -> Vec<(String, i64, String)> {
+    let mut lines = Vec::new();
+    for f in functions {
+        let steps: Vec<&Step> = rec.steps.iter().filter(|s| s.function == *f).collect();
+        assert!(!steps.is_empty(), "{TEST}: no step of {f}");
+        for step in steps {
+            let text = fs::read_to_string(base.join(&step.path)).unwrap();
+            let line = text
+                .lines()
+                .nth(step.line as usize - 1)
+                .unwrap()
+                .to_string();
+            lines.push((step.path.clone(), step.line, line));
+        }
+    }
+    lines
+}
+
+/// The moved recording carries every one of those lines in its `files/`.
+fn assert_carried(moved: &Path, lines: &[(String, i64, String)], what: &str) {
+    for (path, line, want) in lines {
+        let name = codetracer_move_recorder::converter::recording_file_name(Path::new(path))
+            .unwrap_or_else(|| panic!("{what}: {path} names no file"));
+        let copy = moved.join("files").join(name);
+        let text = fs::read_to_string(&copy)
+            .unwrap_or_else(|e| panic!("{what}: {} is not carried: {e}", copy.display()));
+        assert_eq!(
+            text.lines().nth(*line as usize - 1),
+            Some(want.as_str()),
+            "{what}: line {line} of {path} from files/"
+        );
+    }
+}
+
 /// Every step of the package's functions is on the author's file, on the
 /// lines and with the values the source gives, and each function's
 /// parameter stands on that function's own first step.
@@ -696,6 +733,20 @@ fn a_published_and_an_upgraded_package_replay_onto_their_sources() {
         "v1 on v1",
     );
 
+    // The recording carries its sources: moved elsewhere, with the package
+    // out of reach, the lines of run's steps and of the steps counted for
+    // emit read from its files/ alone.
+    let tx_dir = replays.join(&digest_v1);
+    let lines = step_lines(&rec, &tx_dir, &["run", "emit"]);
+    let moved = home.join("moved/out-v1");
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::rename(home.join("out-v1"), &moved).unwrap();
+    let hidden = home.join("v1-out-of-reach");
+    fs::rename(&v1, &hidden).unwrap();
+    assert!(!v1.exists());
+    assert_carried(&moved, &lines, "v1 on v1, moved");
+    fs::rename(&hidden, &v1).unwrap();
+
     // A run interrupted in that folder leaves its mark: the next run
     // replays again over the artifacts the earlier one left, which `sui`
     // refuses unless it is told to overwrite them.
@@ -726,6 +777,11 @@ fn a_published_and_an_upgraded_package_replay_onto_their_sources() {
     // The same transaction without sources stays on the disassembly.
     let rec = record(&node, &digest_v1, &replays, None, &home.join("out-v1-dis"));
     assert_on_disassembly(&rec, "v1 without sources");
+    // A disassembly step's text travels too, under its relative name.
+    let lines = step_lines(&rec, &replays.join(&digest_v1), &["run"]);
+    let moved = home.join("moved/out-v1-dis");
+    fs::rename(home.join("out-v1-dis"), &moved).unwrap();
+    assert_carried(&moved, &lines, "v1 without sources, moved");
 
     // Two copies of the same package both fit: the source is not certain,
     // and neither is used.

@@ -53,6 +53,11 @@ they belong to; a later run for the same digest converts them without
 replaying again and refuses them for another network. A run that was
 interrupted or failed leaves a mark there, and the next run replays again.
 
+A recording carries the text of every file its steps stand on in
+`<out-dir>/files/`, under the name CodeTracer looks it up by (an absolute
+path with its root dropped, a disassembly by its name in the replay folder),
+so the folder opens on another computer.
+
 `--source-dir <dir>` places steps on your own Move sources. A module's
 source is used only when its compiled module (`build/<pkg>/bytecode_modules/
 <module>.mv`, disassembled with `sui move disassemble`) has the same

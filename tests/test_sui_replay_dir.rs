@@ -570,9 +570,9 @@ fn a_block_of_non_move_commands_interns_no_host_path() {
     let ct = fs::read_dir(out.path())
         .unwrap()
         .flatten()
-        .next()
-        .unwrap()
-        .path();
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .unwrap();
     let doc = codetracer_move_recorder::positions::container_positions(&ct).unwrap();
     let paths: Vec<&str> = doc["paths"]
         .as_array()

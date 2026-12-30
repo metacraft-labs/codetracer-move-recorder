@@ -160,7 +160,14 @@ pub fn convert_trace_with_options(
     options: ConverterOptions,
 ) -> Result<()> {
     write_bundle(source_path, out_dir, None, |writer| {
-        convert_trace_into_writer_with_options(trace_data, source_map, source_path, writer, options)
+        convert_events(
+            trace_data,
+            source_map,
+            source_path,
+            writer,
+            options,
+            DebugInfo::discover(source_path),
+        )
     })
 }
 
@@ -199,7 +206,7 @@ fn write_bundle(
     source_path: &Path,
     out_dir: &Path,
     recording_id: Option<&str>,
-    convert: impl FnOnce(&mut dyn TraceWriter) -> Result<()>,
+    convert: impl FnOnce(&mut dyn TraceWriter) -> Result<Vec<CarriedText>>,
 ) -> Result<()> {
     // -- 1. Create trace writer ------------------------------------------------
     let program_name = if source_path
@@ -241,7 +248,8 @@ fn write_bundle(
         .map_err(|e| eyre!("{e}"))?;
 
     // -- 3. Convert events into writer ----------------------------------------
-    convert(&mut *writer)?;
+    let texts = convert(&mut *writer)?;
+    write_recording_files(out_dir, &texts)?;
 
     // -- 4. Finish writing ----------------------------------------------------
     TraceWriter::finish_writing_trace_events(&mut *writer).map_err(|e| eyre!("{e}"))?;
@@ -299,6 +307,7 @@ pub fn convert_trace_into_writer_with_options(
         options,
         debug_info,
     )
+    .map(drop)
 }
 
 /// In-memory twin of [`convert_trace_with_debug_info`]: feed `writer`
@@ -319,6 +328,7 @@ pub fn convert_trace_into_writer_with_debug_info(
         options.with_debug_info_source_lines(),
         debug_info,
     )
+    .map(drop)
 }
 
 fn convert_events(
@@ -328,7 +338,7 @@ fn convert_events(
     writer: &mut dyn TraceWriter,
     options: ConverterOptions,
     debug_info: DebugInfo,
-) -> Result<()> {
+) -> Result<Vec<CarriedText>> {
     // -- 1. Parse NDJSON -------------------------------------------------------
     let text =
         std::str::from_utf8(trace_data).map_err(|e| eyre!("trace data is not valid UTF-8: {e}"))?;
@@ -456,11 +466,31 @@ fn convert_events(
     for (path, lengths) in debug_info.iter_source_line_lengths() {
         register(writer, path, lengths);
     }
-    let primary_lengths = std::fs::read_to_string(source_path)
-        .ok()
-        .map(|src| crate::move_debug_info::compute_line_lengths(&src))
+    // Read once: the same text gives the line table and the copy the
+    // recording carries.
+    let primary_text = std::fs::read_to_string(source_path).ok();
+    let primary_lengths = primary_text
+        .as_deref()
+        .map(crate::move_debug_info::compute_line_lengths)
         .unwrap_or_default();
     register(writer, source_path, &primary_lengths);
+
+    // The texts the recording names, to be carried in its `files/` folder.
+    let mut carried: Vec<CarriedText> = debug_info
+        .iter_source_texts()
+        .map(|(path, text)| CarriedText {
+            path: path.to_path_buf(),
+            text: text.to_string(),
+        })
+        .collect();
+    if let Some(text) = primary_text
+        && !carried.iter().any(|c| c.path == source_path)
+    {
+        carried.push(CarriedText {
+            path: source_path.to_path_buf(),
+            text,
+        });
+    }
 
     TraceWriter::start(writer, first_step_path, Line(first_step_line as i64));
     // `start` takes no column.  It leaves the entry step pending, and a
@@ -1022,7 +1052,88 @@ fn convert_events(
     // Close the implicit toplevel frame opened by `TraceWriter::start`.
     TraceWriter::register_return(writer, NONE_VALUE);
 
+    Ok(carried)
+}
+
+/// A text the recording names in its path list, with the bytes its lines
+/// were computed from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedText {
+    /// The path as the recording names it: absolute for an author's file,
+    /// relative to the replay folder for a disassembly.
+    pub path: std::path::PathBuf,
+    pub text: String,
+}
+
+/// The name below `files/` a recorded path stands for, by CodeTracer's rule
+/// (`recording_names.nim`, `recordingName`): an absolute path with its root
+/// dropped, a relative one as it is; `.` parts dropped.  `None` for a path
+/// with a `..` part, or one that names nothing.
+pub fn recording_file_name(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut name = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(part) => name.push(part),
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            Component::ParentDir => return None,
+        }
+    }
+    (!name.as_os_str().is_empty()).then_some(name)
+}
+
+/// Write each text into `<out_dir>/files/<name>`.  Nothing is written
+/// outside `files/`: a name with a `..` part is refused, no link on the
+/// way is followed (an existing link is refused), and every file is
+/// created new.  A refused text is named on stderr and left out.
+fn write_recording_files(out_dir: &Path, texts: &[CarriedText]) -> Result<()> {
+    if texts.is_empty() {
+        return Ok(());
+    }
+    let root = out_dir.join("files");
+    for carried in texts {
+        if let Err(reason) = write_below(&root, carried) {
+            eprintln!(
+                "[codetracer-move-recorder] warning: {} is not carried in the recording: {reason}",
+                carried.path.display()
+            );
+        }
+    }
     Ok(())
+}
+
+fn write_below(root: &Path, carried: &CarriedText) -> std::result::Result<(), String> {
+    use std::io::Write;
+    let name = recording_file_name(&carried.path)
+        .ok_or_else(|| "its name leaves the recording's files/ folder".to_string())?;
+    // Every folder from `files/` down is a real folder: created here, or
+    // already one, never a link.
+    let mut dir = root.to_path_buf();
+    let parents: Vec<_> = name
+        .parent()
+        .map(|p| p.components().collect())
+        .unwrap_or_default();
+    for part in std::iter::once(None).chain(parents.into_iter().map(Some)) {
+        if let Some(part) = part {
+            dir.push(part);
+        }
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("{} is a link", dir.display()));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(format!("{} is not a folder", dir.display())),
+            Err(_) => std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?,
+        }
+    }
+    let file = root.join(&name);
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    out.write_all(carried.text.as_bytes())
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// Holds pre-registered CodeTracer type IDs for Move types.
@@ -1886,5 +1997,95 @@ pub fn convert_move_value(
                 type_id: variant_type_id,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod recording_files {
+    use super::{CarriedText, recording_file_name, write_recording_files};
+    use std::path::{Path, PathBuf};
+
+    fn carried(path: &str, text: &str) -> CarriedText {
+        CarriedText {
+            path: PathBuf::from(path),
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_path_names_the_file_codetracer_looks_up() {
+        assert_eq!(
+            recording_file_name(Path::new("/home/a/pkg/sources/m.move")),
+            Some(PathBuf::from("home/a/pkg/sources/m.move"))
+        );
+        assert_eq!(
+            recording_file_name(Path::new("0x2/bytecode/./event.mvb")),
+            Some(PathBuf::from("0x2/bytecode/event.mvb"))
+        );
+        assert_eq!(recording_file_name(Path::new("/a/../etc/passwd")), None);
+        assert_eq!(recording_file_name(Path::new("/")), None);
+    }
+
+    #[test]
+    fn texts_are_written_below_files_and_a_planted_parent_part_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("rec");
+        std::fs::create_dir(&out).unwrap();
+        write_recording_files(
+            &out,
+            &[
+                carried("/src/pkg/sources/m.move", "module m {}\n"),
+                carried("/src/pkg/../../outside.move", "planted\n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.join("files/src/pkg/sources/m.move")).unwrap(),
+            "module m {}\n"
+        );
+        // Nothing for the planted name, inside or outside the recording.
+        assert!(!dir.path().join("outside.move").exists());
+        assert!(!out.join("outside.move").exists());
+        let mut written = Vec::new();
+        for entry in walkdir::WalkDir::new(out.join("files")) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                written.push(entry.path().strip_prefix(&out).unwrap().to_path_buf());
+            }
+        }
+        assert_eq!(written, [PathBuf::from("files/src/pkg/sources/m.move")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("rec");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(out.join("files")).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        // A link where a folder of the name would go, and a link where the
+        // file itself would go.
+        std::os::unix::fs::symlink(&elsewhere, out.join("files/src")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("target"), out.join("files/top.move")).unwrap();
+        write_recording_files(
+            &out,
+            &[
+                carried("/src/m.move", "through a folder link\n"),
+                carried("/top.move", "through a file link\n"),
+                carried("/ok/n.move", "fine\n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_dir(&elsewhere).unwrap().count(),
+            0,
+            "nothing written through a link"
+        );
+        // CONTROL: the text with a clean name is written.
+        assert_eq!(
+            std::fs::read_to_string(out.join("files/ok/n.move")).unwrap(),
+            "fine\n"
+        );
     }
 }

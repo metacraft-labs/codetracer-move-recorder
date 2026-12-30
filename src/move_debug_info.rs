@@ -127,6 +127,10 @@ pub struct ModuleDebugInfo {
     /// (see [`FunctionDebugInfo::pc_to_path`]), with its per-line byte
     /// lengths, so the converter registers it like the module's own.
     pub other_sources: Vec<(PathBuf, Vec<u32>)>,
+    /// The text of `source_path` and of each of `other_sources`, as it was
+    /// read (and, where a hash is known, checked), under the same paths.
+    /// A recording carries these bytes in its `files/` folder.
+    pub texts: Vec<(PathBuf, String)>,
 }
 
 /// Workspace of debug-info modules.
@@ -396,9 +400,10 @@ impl DebugInfo {
                             (package.clone(), parsed.module),
                             ModuleDebugInfo {
                                 functions: parsed.functions,
-                                source_path: Some(relative),
+                                source_path: Some(relative.clone()),
                                 line_lengths: compute_line_lengths(&text),
                                 other_sources: Vec::new(),
+                                texts: vec![(relative, text)],
                             },
                         );
                     }
@@ -1011,7 +1016,8 @@ fn parse_module_debug_json_with_address(
         .parent()
         .and_then(Path::parent)
         .map(|pkg| pkg.join("sources"));
-    let mut by_hash: Option<HashMap<String, PathBuf>> = None;
+    // Hash -> (path, text): the text is the bytes that were hashed.
+    let mut by_hash: Option<HashMap<String, (PathBuf, String)>> = None;
     let mut resolve = |hash: &str| -> Option<(PathBuf, String)> {
         let index = by_hash.get_or_insert_with(|| {
             let mut index = HashMap::new();
@@ -1021,14 +1027,16 @@ fn parse_module_debug_json_with_address(
                     if file.extension().and_then(|e| e.to_str()) == Some("move")
                         && let Ok(bytes) = fs::read(file)
                     {
-                        index.insert(sha256(&bytes), file.to_path_buf());
+                        let hash = sha256(&bytes);
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            index.insert(hash, (file.to_path_buf(), text));
+                        }
                     }
                 }
             }
             index
         });
-        let file = index.get(&hash.to_ascii_lowercase())?;
-        Some((file.clone(), fs::read_to_string(file).ok()?))
+        index.get(&hash.to_ascii_lowercase()).cloned()
     };
     let mut unplaced = 0;
     let (_, info) = build_module(raw, &source_text, source_path, &mut resolve, &mut unplaced)?;
@@ -1051,9 +1059,15 @@ fn source_is_the_built_text(debug_json: &Path, info: &ModuleDebugInfo) -> bool {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RawDebugInfo>(&bytes).ok())
         .and_then(|raw| raw.definition_location.and_then(|loc| loc.file_hash));
-    let text = info.source_path.as_deref().and_then(|p| fs::read(p).ok());
+    // The bytes the module's lines were computed from, not the file read
+    // again: those are what the recording carries.
+    let text = info
+        .source_path
+        .as_deref()
+        .and_then(|own| info.texts.iter().find(|(p, _)| p == own))
+        .map(|(_, text)| text.as_bytes());
     match (recorded, text) {
-        (Some(recorded), Some(text)) => sha256(&text).eq_ignore_ascii_case(&recorded),
+        (Some(recorded), Some(text)) => sha256(text).eq_ignore_ascii_case(&recorded),
         _ => false,
     }
 }
@@ -1177,6 +1191,18 @@ fn build_module(
         module_short_name,
         ModuleDebugInfo {
             functions,
+            texts: {
+                let mut texts: Vec<(PathBuf, String)> = others
+                    .values()
+                    .flatten()
+                    .map(|(path, text, _)| (path.clone(), text.clone()))
+                    .collect();
+                texts.sort();
+                if let Some(own) = &source_path {
+                    texts.insert(0, (own.clone(), source_text.to_string()));
+                }
+                texts
+            },
             source_path,
             line_lengths,
             other_sources: {
@@ -1363,6 +1389,20 @@ impl DebugInfo {
         paths.sort_by(|a, b| a.0.cmp(b.0));
         paths.into_iter()
     }
+
+    /// Every text a module's lines are placed on, by the path the
+    /// recording names it with, each once, in path order.
+    pub fn iter_source_texts(&self) -> impl Iterator<Item = (&Path, &str)> + '_ {
+        let mut texts: Vec<(&Path, &str)> = self
+            .modules
+            .values()
+            .chain(self.by_package.values())
+            .flat_map(|m| m.texts.iter().map(|(p, t)| (p.as_path(), t.as_str())))
+            .collect();
+        texts.sort_by(|a, b| a.0.cmp(b.0));
+        texts.dedup_by(|a, b| a.0 == b.0);
+        texts.into_iter()
+    }
 }
 
 /// Strip the compiler-internal `#scope#unique` suffix from a local /
@@ -1534,11 +1574,19 @@ fn parse_aptos_source_module(
         .map(|t| (t.path.clone(), compute_line_lengths(&t.text)))
         .collect();
     other_sources.sort();
+    let mut module_texts: Vec<(PathBuf, String)> = texts
+        .values()
+        .filter(|t| t.path != own.path)
+        .map(|t| (t.path.clone(), t.text.clone()))
+        .collect();
+    module_texts.sort();
+    module_texts.insert(0, (own.path.clone(), own.text.clone()));
     Ok(ModuleDebugInfo {
         functions,
         source_path: Some(own.path.clone()),
         line_lengths: compute_line_lengths(&own.text),
         other_sources,
+        texts: module_texts,
     })
 }
 
