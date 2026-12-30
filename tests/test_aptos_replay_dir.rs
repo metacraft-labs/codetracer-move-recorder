@@ -802,3 +802,303 @@ fn control_a_text_the_map_was_not_made_for_is_refused() {
             .any(|(p, _)| *p == masm_path("chain_id"))
     );
 }
+
+// ---- kept `--replay-dir` belongs to one network and version ----
+//
+// MOCK JUSTIFICATION: `aptos` and `curl` are replaced by small shell scripts.
+// The real CLI replays a transaction fetched from a live REST node, which a
+// test cannot depend on. The scripts reproduce only the part of the CLI
+// contract the recorder relies on — `move replay --trace` writes a trace,
+// `move disassemble` writes the fixture's `.mv.masm`, and `curl` answers with
+// a bytecode header — and the traces they write are either the committed
+// fixture or a short Aptos-shaped trace naming `chain_id::get`. Everything
+// the recorder does with that output runs unmocked.
+
+#[cfg(unix)]
+mod replay_dir_cli {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+
+    const RECORDING_ID: &str = "019a4b9e-8d00-7abc-8def-0123456789ab";
+    const FIXTURE_VERSION: &str = "7881330395";
+
+    fn write_script(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -e\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    struct Sandbox {
+        root: tempfile::TempDir,
+        bin: PathBuf,
+        kept: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let root = tempfile::TempDir::new().unwrap();
+            let bin = root.path().join("bin");
+            let kept = root.path().join("kept");
+            fs::create_dir_all(&bin).unwrap();
+            fs::create_dir_all(&kept).unwrap();
+            Sandbox { root, bin, kept }
+        }
+
+        fn out(&self, name: &str) -> PathBuf {
+            let out = self.root.path().join(name);
+            fs::create_dir_all(&out).unwrap();
+            out
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            let path = format!(
+                "{}:{}",
+                self.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            Command::new(env!("CARGO_BIN_EXE_codetracer-move-recorder"))
+                .args(args)
+                .env("PATH", path)
+                .env_remove("CODETRACER_MOVE_RECORDER_DISABLED")
+                .output()
+                .expect("failed to run codetracer-move-recorder")
+        }
+    }
+
+    fn version_one_trace() -> &'static str {
+        concat!(
+            "{\"version\":3}\n",
+            "{\"OpenFrame\":{\"frame\":{\"frame_id\":0,\"function_name\":\"versioned_prologue\",\"module\":{\"address\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"name\":\"transaction_validation\"},\"version_id\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"binary_member_index\":24,\"type_instantiation\":[],\"return_types\":[],\"parameters\":[],\"locals_types\":[],\"is_native\":false},\"gas_left\":1000}}\n",
+            "{\"Instruction\":{\"type_parameters\":[],\"pc\":0,\"gas_left\":1000,\"instruction\":\"LD_U64\"}}\n",
+            "{\"CloseFrame\":{\"frame_id\":0,\"return_\":[],\"gas_left\":900}}\n",
+            "{\"OpenFrame\":{\"frame\":{\"frame_id\":1,\"function_name\":\"get\",\"module\":{\"address\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"name\":\"chain_id\"},\"version_id\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"binary_member_index\":0,\"type_instantiation\":[],\"return_types\":[],\"parameters\":[],\"locals_types\":[],\"is_native\":false},\"gas_left\":800}}\n",
+            "{\"Instruction\":{\"type_parameters\":[],\"pc\":0,\"gas_left\":800,\"instruction\":\"LD_CONST\"}}\n",
+            "{\"CloseFrame\":{\"frame_id\":1,\"return_\":[],\"gas_left\":700}}\n",
+        )
+    }
+
+    fn fake_aptos(sandbox: &Sandbox) {
+        let fixture_trace = sandbox.bin.join("fixture-trace.json");
+        fs::write(&fixture_trace, unzstd(&fixture().join("trace.json.zst"))).unwrap();
+        let version_one = sandbox.bin.join("version-one.json");
+        fs::write(&version_one, version_one_trace()).unwrap();
+        let masm_dir = fixture()
+            .join("0x0000000000000000000000000000000000000000000000000000000000000001/bytecode");
+        write_script(
+            &sandbox.bin,
+            "aptos",
+            &format!(
+                "if [ \"$1\" = --version ]; then echo 'aptos 0.0.0-test'; exit 0; fi\n\
+                 cmd=\"$1 $2\"; trace=; mv=; outdir=; txn=; net=\n\
+                 while [ $# -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     --trace) trace=\"$2\"; shift ;;\n\
+                     --bytecode-path) mv=\"$2\"; shift ;;\n\
+                     --output-dir) outdir=\"$2\"; shift ;;\n\
+                     --txn-id) txn=\"$2\"; shift ;;\n\
+                     --network) net=\"$2\"; shift ;;\n\
+                   esac\n\
+                   shift\n\
+                 done\n\
+                 case \"$cmd\" in\n\
+                 'move replay')\n\
+                   if [ \"$txn\" = 1 ] || [ \"$net\" = testnet ]; then\n\
+                     cp '{}' \"$trace\"\n\
+                   else\n\
+                     cp '{}' \"$trace\"\n\
+                   fi\n\
+                   exit 0 ;;\n\
+                 'move disassemble') m=$(basename \"$mv\" .mv); cp '{}'/\"$m.mv.masm\" \"$outdir/\"; exit 0 ;;\n\
+                 esac\nexit 2\n",
+                version_one.display(),
+                fixture_trace.display(),
+                masm_dir.display()
+            ),
+        );
+        write_script(
+            &sandbox.bin,
+            "curl",
+            "printf '{\"bytecode\":\"0xa11ceb0b\"}'\n",
+        );
+    }
+
+    fn container(out: &Path) -> PathBuf {
+        let cts: Vec<PathBuf> = fs::read_dir(out)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "ct"))
+            .collect();
+        assert_eq!(cts.len(), 1, "{cts:?}");
+        cts.into_iter().next().unwrap()
+    }
+
+    fn recording(ct: &Path) -> (Vec<String>, Vec<(PathBuf, i64)>) {
+        let doc = codetracer_move_recorder::positions::container_positions(ct).unwrap();
+        let names = doc["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["function"].as_str().unwrap().to_string())
+            .collect();
+        let paths: Vec<PathBuf> = doc["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| PathBuf::from(p.as_str().unwrap()))
+            .collect();
+        let steps = doc["pathId"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(doc["line"].as_array().unwrap())
+            .map(|(p, l)| {
+                (
+                    paths[p.as_u64().unwrap() as usize].clone(),
+                    l.as_i64().unwrap(),
+                )
+            })
+            .collect();
+        (names, steps)
+    }
+
+    fn recording_holds_id(ct: &Path, id: &str) -> bool {
+        fs::read(ct)
+            .unwrap()
+            .windows(id.len())
+            .any(|w| w == id.as_bytes())
+    }
+
+    fn aptos_replay(
+        sb: &Sandbox,
+        version: &str,
+        network: &str,
+        out: &Path,
+        extra: &[&str],
+    ) -> Output {
+        let aptos_cli = sb.bin.join("aptos");
+        let mut args = vec![
+            "aptos-replay",
+            "--txn-version",
+            version,
+            "--network",
+            network,
+            "--aptos-cli",
+            aptos_cli.to_str().unwrap(),
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        sb.run(&args)
+    }
+
+    #[test]
+    fn a_kept_replay_dir_records_the_version_that_was_asked_for() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos(&sb);
+        fs::write(sb.kept.join("user-kept.txt"), b"keep me").unwrap();
+        let first_out = sb.out("out-fixture");
+        let first = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &first_out, &[]);
+        assert!(
+            first.status.success(),
+            "first aptos-replay should succeed; stderr: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let (first_names, first_steps) = recording(&container(&first_out));
+        assert!(
+            first_names
+                .iter()
+                .any(|n| n.contains("aptos_account::transfer")),
+            "{first_names:?}"
+        );
+        assert!(first_steps.len() > 1, "{first_steps:?}");
+
+        let second_out = sb.out("out-version-1");
+        let second = aptos_replay(
+            &sb,
+            "1",
+            "mainnet",
+            &second_out,
+            &["--recording-id", RECORDING_ID],
+        );
+        assert!(
+            second.status.success(),
+            "asking for version 1 should succeed; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let ct = container(&second_out);
+        let (names, steps) = recording(&ct);
+        assert!(
+            names.iter().any(|n| n.contains("chain_id::get")),
+            "the recording must be the version that was asked for; {names:?}"
+        );
+        // CONTROL: the previously replayed fixture must not be reused.
+        assert!(
+            !names.iter().any(|n| n.contains("aptos_account::transfer")),
+            "kept trace of the previous version was reused; {names:?}"
+        );
+        let get_line = first_instruction_line(&masm("chain_id"), 0) as i64;
+        assert!(
+            steps
+                .iter()
+                .any(|(p, l)| *p == masm_path("chain_id") && *l == get_line),
+            "steps must land on chain_id::get; steps={steps:?} expected line {get_line}"
+        );
+        assert!(
+            recording_holds_id(&ct, RECORDING_ID),
+            "--recording-id must be written"
+        );
+        assert_eq!(
+            fs::read(sb.kept.join("user-kept.txt")).unwrap(),
+            b"keep me",
+            "a file the user already had must not be deleted"
+        );
+    }
+
+    #[test]
+    fn a_kept_replay_dir_records_the_network_that_was_asked_for() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos(&sb);
+        let first_out = sb.out("out-mainnet");
+        let first = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &first_out, &[]);
+        assert!(
+            first.status.success(),
+            "mainnet aptos-replay should succeed; stderr: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+
+        let second_out = sb.out("out-testnet");
+        let second = aptos_replay(
+            &sb,
+            FIXTURE_VERSION,
+            "testnet",
+            &second_out,
+            &["--recording-id", RECORDING_ID],
+        );
+        assert!(
+            second.status.success(),
+            "testnet aptos-replay should succeed; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let ct = container(&second_out);
+        let (names, steps) = recording(&ct);
+        assert!(
+            names.iter().any(|n| n.contains("chain_id::get")),
+            "the recording must be the network that was asked for; {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("aptos_account::transfer")),
+            "kept mainnet artifacts were reused for --network testnet; {names:?}"
+        );
+        assert!(
+            steps.iter().any(|(p, _)| *p == masm_path("chain_id")),
+            "steps={steps:?}"
+        );
+        assert!(recording_holds_id(&ct, RECORDING_ID));
+        assert!(sb.kept.is_dir());
+    }
+}

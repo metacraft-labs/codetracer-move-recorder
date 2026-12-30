@@ -83,18 +83,32 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
             (scratch.path().to_path_buf(), Some(scratch))
         }
     };
-    let tx_dir = base.join(&config.digest);
+    // Kept artifacts live under a folder named for the node as well as the
+    // digest: the same digest on another node is another transaction.
+    // A directory that already holds `<digest>/` from an older layout is
+    // left in place and is not reused, because it does not record which
+    // node it came from.
+    let node_dir = base.join(kept_artifact_key(&config.node));
+    let tx_dir = node_dir.join(&config.digest);
     if !tx_dir.join("trace.json.zst").is_file() {
-        run_sui_replay(&config.node, &config.digest, &base)?;
+        run_sui_replay(&config.node, &config.digest, &node_dir)?;
     }
 
     // Step 2: With explicit Move sources, convert against them (the
     // local-development workflow); otherwise convert against the
     // disassembly and debug info `sui replay` wrote for every package.
+    // Both paths share the same size bound, empty-trace refusal and
+    // recording id.
     match &config.source_dir {
         Some(dir) => {
             let trace_file = find_trace_file(&tx_dir)?;
-            replay_from_existing_trace(&trace_file, std::slice::from_ref(dir), &config.out_dir)
+            replay_from_existing_trace_bounded(
+                &trace_file,
+                std::slice::from_ref(dir),
+                &config.out_dir,
+                config.max_trace_bytes,
+                config.recording_id.as_deref(),
+            )
         }
         None => convert_sui_replay_dir_bounded(
             &tx_dir,
@@ -104,6 +118,23 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
         )
         .map(|_| ()),
     }
+}
+
+/// A filesystem-safe folder name for a network or node label.  Named
+/// networks (`mainnet`, `testnet`, `devnet`) stay readable; a URL is
+/// rewritten so `/` and `:` cannot escape the kept replay directory.
+pub(crate) fn kept_artifact_key(label: &str) -> String {
+    let key: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if key.is_empty() { "_".to_string() } else { key }
 }
 
 /// What converting a `sui replay` directory loaded and refused.
@@ -343,42 +374,59 @@ pub fn replay_from_existing_trace(
     search_dirs: &[PathBuf],
     out_dir: &Path,
 ) -> Result<()> {
-    let trace_data = read_trace_file(trace_file)?;
+    replay_from_existing_trace_bounded(
+        trace_file,
+        search_dirs,
+        out_dir,
+        DEFAULT_MAX_TRACE_BYTES,
+        None,
+    )
+}
 
-    // Discover source files.
-    let source_lookup = SourceLookup::new(search_dirs.to_vec());
-    let source_map = source_lookup.build_source_map();
+/// [`replay_from_existing_trace`] with the same size bound and recording id
+/// the disassembly path uses.  Reading and checking the trace goes through
+/// [`convert_replay_trace`], so `--source-dir` cannot skip those checks.
+pub fn replay_from_existing_trace_bounded(
+    trace_file: &Path,
+    search_dirs: &[PathBuf],
+    out_dir: &Path,
+    max_trace_bytes: u64,
+    recording_id: Option<&str>,
+) -> Result<()> {
+    convert_replay_trace(
+        trace_file,
+        out_dir,
+        max_trace_bytes,
+        recording_id,
+        || Ok((debug_info_from_source_dirs(search_dirs), Vec::new())),
+        converter::ConverterOptions::default(),
+        "transaction.move",
+    )
+    .map(|_| ())
+}
 
-    // Determine source path: try to find any .move file in the search dirs,
-    // otherwise fall back to a generic name.
-    let source_path = source_lookup
-        .resolve("main")
-        .or_else(|| {
-            // Try to find any .move file
-            search_dirs.iter().find_map(|dir| {
-                if dir.exists() {
-                    walkdir::WalkDir::new(dir)
-                        .into_iter()
-                        .filter_map(|e| e.ok())
-                        .find(|e| e.path().extension().is_some_and(|ext| ext == "move"))
-                        .map(|e| e.path().to_path_buf())
-                } else {
-                    None
-                }
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("transaction.move"));
+/// Load the package debug info that sits beside the Move sources in
+/// `search_dirs`.  The source file of the module that ran is then taken
+/// from that debug info (`first_frame_source`), not from whichever `.move`
+/// file a directory walk finds first.
+fn debug_info_from_source_dirs(search_dirs: &[PathBuf]) -> DebugInfo {
+    match first_move_source(search_dirs) {
+        Some(path) => DebugInfo::discover(&path),
+        None => DebugInfo::empty(),
+    }
+}
 
-    // Create output directory.
-    fs::create_dir_all(out_dir)
-        .wrap_err_with(|| format!("Failed to create output directory: {}", out_dir.display()))?;
-
-    // Convert the trace.
-    converter::convert_trace(&trace_data, &source_map, &source_path, out_dir)?;
-
-    eprintln!("Trace files written to {}", out_dir.display());
-
-    Ok(())
+fn first_move_source(search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    search_dirs.iter().find_map(|dir| {
+        if !dir.exists() {
+            return None;
+        }
+        walkdir::WalkDir::new(dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().is_some_and(|ext| ext == "move"))
+            .map(|e| e.path().to_path_buf())
+    })
 }
 
 /// Run `sui replay --trace --digest <DIGEST> --node <NODE> -o <OUT>`, which

@@ -135,9 +135,10 @@ enum Commands {
         #[arg(long, alias = "rpc-url", default_value = "mainnet")]
         node: String,
 
-        /// Keep `sui replay`'s artifacts here (`<DIR>/<DIGEST>/`).  When it
-        /// already holds the transaction's trace, the transaction is
-        /// converted without replaying it again.
+        /// Keep `sui replay`'s artifacts here (`<DIR>/<NODE>/<DIGEST>/`).
+        /// When that folder already holds the transaction's trace, the
+        /// transaction is converted without replaying it again.  A folder
+        /// left by an older layout (`<DIR>/<DIGEST>/`) is not reused.
         #[arg(long)]
         replay_dir: Option<PathBuf>,
 
@@ -195,10 +196,13 @@ enum Commands {
         #[arg(long, env = "APTOS_NODE_API_KEY", hide_env_values = true)]
         node_api_key: Option<String>,
 
-        /// Keep the replay's artifacts here: `trace.json` and, per module,
+        /// Keep the replay's artifacts here, under
+        /// `<DIR>/<NETWORK>/<VERSION>/`: `trace.json` and, per module,
         /// `0x<address>/bytecode/<module>.mv` and its `.mv.masm`
-        /// disassembly.  An existing trace is not replayed again and
-        /// existing modules are not fetched again.
+        /// disassembly.  An existing trace for that network and version is
+        /// not replayed again and existing modules are not fetched again.
+        /// A `trace.json` left at the top of `<DIR>` by an older layout is
+        /// not reused.
         #[arg(long)]
         replay_dir: Option<PathBuf>,
 
