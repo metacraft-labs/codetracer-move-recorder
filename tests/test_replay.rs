@@ -166,6 +166,77 @@ fn test_replay_end_to_end_with_existing_trace() {
     );
 }
 
+/// Write replay disassembly whose function names and pcs match a local
+/// debug-info JSON, so `--source-dir` can accept that module.
+fn write_matching_replay_module_impl(
+    prepared: &Path,
+    package: &str,
+    module: &str,
+    debug_json: &Path,
+    source: &Path,
+) {
+    let source_text = fs::read_to_string(source).unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(debug_json).unwrap()).unwrap();
+    let mut mvb = format!("module {package}::{module} {{\n");
+    let mut functions = serde_json::Map::new();
+    for (index, function) in raw["function_map"].as_object().unwrap() {
+        let start = function["definition_location"]["start"].as_u64().unwrap() as usize;
+        let end = function["definition_location"]["end"].as_u64().unwrap() as usize;
+        let name = source_text.get(start..end).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let name_at = mvb.len();
+        mvb.push_str(name);
+        mvb.push('\n');
+        let mut code_map = serde_json::Map::new();
+        if let Some(pcs) = function["code_map"].as_object() {
+            for pc in pcs.keys() {
+                code_map.insert(
+                    pc.clone(),
+                    serde_json::json!({"start": name_at, "end": name_at + name.len()}),
+                );
+            }
+        }
+        functions.insert(
+            index.clone(),
+            serde_json::json!({
+                "definition_location": {"start": name_at, "end": name_at + name.len()},
+                "parameters": [],
+                "locals": [],
+                "code_map": code_map,
+            }),
+        );
+    }
+    mvb.push_str("}\n");
+    let hash = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(mvb.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    for function in functions.values_mut() {
+        function["definition_location"]["file_hash"] = serde_json::json!(hash);
+        if let Some(code_map) = function["code_map"].as_object_mut() {
+            for loc in code_map.values_mut() {
+                loc["file_hash"] = serde_json::json!(hash);
+            }
+        }
+    }
+    let json = serde_json::json!({
+        "version": 2,
+        "from_file_path": null,
+        "definition_location": {"file_hash": hash, "start": 0, "end": mvb.len()},
+        "module_name": [package.trim_start_matches("0x"), module],
+        "function_map": functions,
+    });
+    let dir = prepared.join(package).join("bytecode");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{module}.mvb")), mvb).unwrap();
+    fs::write(dir.join(format!("{module}.json")), json.to_string()).unwrap();
+}
+
 // ---- `replay --source-dir` shares the checks of the disassembly path ----
 //
 // MOCK JUSTIFICATION: `sui` is replaced by a small shell script first on
@@ -191,6 +262,16 @@ mod source_dir_cli {
 
     fn flow_test_package() -> PathBuf {
         manifest_dir().join("test-programs/move/flow_test")
+    }
+
+    fn write_matching_replay_module(
+        prepared: &Path,
+        package: &str,
+        module: &str,
+        debug_json: &Path,
+        source: &Path,
+    ) {
+        write_matching_replay_module_impl(prepared, package, module, debug_json, source);
     }
 
     fn computation_trace() -> PathBuf {
@@ -238,6 +319,7 @@ mod source_dir_cli {
     }
 
     fn fake_sui_writes(sandbox: &Sandbox, trace: &Path) {
+        let prepared = sandbox.bin.join("prepared");
         write_script(
             &sandbox.bin,
             "sui",
@@ -251,9 +333,12 @@ mod source_dir_cli {
                      shift\n\
                    done\n\
                    mkdir -p \"$out/$digest\"\n\
+                   if [ -d '{}' ]; then cp -a '{}'/. \"$out/$digest/\"; fi\n\
                    cp '{}' \"$out/$digest/trace.json.zst\"\n\
                    exit 0 ;;\n\
                  esac\nexit 2\n",
+                prepared.display(),
+                prepared.display(),
                 trace.display()
             ),
         );
@@ -297,6 +382,13 @@ mod source_dir_cli {
         let sb = Sandbox::new();
         fake_sui_writes(&sb, &computation_trace());
         let source_dir = flow_test_package();
+        write_matching_replay_module(
+            &sb.bin.join("prepared"),
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "flow_test",
+            &source_dir.join("build/flow_test/debug_info/flow_test.json"),
+            &source_dir.join("sources/flow_test.move"),
+        );
         // CONTROL: the first `.move` file a directory walk finds is not the
         // module this trace runs, so taking that file would record the wrong
         // source.
@@ -516,6 +608,7 @@ mod source_dir_packages {
     }
 
     fn fake_sui_writes(sandbox: &Sandbox, trace: &Path) {
+        let prepared = sandbox.bin.join("prepared");
         write_script(
             &sandbox.bin,
             "sui",
@@ -529,9 +622,12 @@ mod source_dir_packages {
                      shift\n\
                    done\n\
                    mkdir -p \"$out/$digest\"\n\
+                   if [ -d '{}' ]; then cp -a '{}'/. \"$out/$digest/\"; fi\n\
                    cp '{}' \"$out/$digest/trace.json.zst\"\n\
                    exit 0 ;;\n\
                  esac\nexit 2\n",
+                prepared.display(),
+                prepared.display(),
                 trace.display()
             ),
         );
@@ -614,20 +710,16 @@ mod source_dir_packages {
             "unmatched --source-dir must warn; stderr: {stderr}"
         );
 
-        let (paths, _) = paths_and_lines(&positions(&container(&sb.out)));
+        let (paths, lines) = paths_and_lines(&positions(&container(&sb.out)));
+        // Nothing matched, so the recording stays on the disassembly path
+        // rather than an unrelated `.move` file found by a directory walk.
         assert!(
-            paths.iter().any(|p| p.ends_with("flow_test.move")),
-            "the recording must name a .move file that exists; paths={paths:?}"
-        );
-        // CONTROL: a missing `transaction.move` is the unmatched fallback
-        // pull request #20 writes.
-        assert!(
-            !paths.iter().any(|p| p.ends_with("transaction.move")),
-            "recording named transaction.move, which does not exist; paths={paths:?}"
+            !paths.iter().any(|p| p.ends_with("flow_test.move")),
+            "unmatched sources must not be recorded as the running module; paths={paths:?}"
         );
         assert!(
-            source_dir.join("flow_test.move").is_file(),
-            "the named source must exist on disk"
+            lines.iter().all(|&l| l == 1) || paths.iter().any(|p| p.ends_with(".mvb")),
+            "unmatched --source-dir should show disassembly; paths={paths:?} lines={lines:?}"
         );
     }
 
@@ -693,6 +785,21 @@ mod source_dir_packages {
         let sb = Sandbox::new();
         fake_sui_writes(&sb, &fixtures().join("traces/alpha_then_beta.json.zst"));
         let source_dir = fixtures();
+        let prepared = sb.bin.join("prepared");
+        write_matching_replay_module_impl(
+            &prepared,
+            "0x000000000000000000000000000000000000000000000000000000000000000a",
+            "alpha",
+            &source_dir.join("pkg_alpha/build/pkg_alpha/debug_info/alpha.json"),
+            &source_dir.join("pkg_alpha/sources/alpha.move"),
+        );
+        write_matching_replay_module_impl(
+            &prepared,
+            "0x000000000000000000000000000000000000000000000000000000000000000b",
+            "beta",
+            &source_dir.join("pkg_beta/build/pkg_beta/debug_info/beta.json"),
+            &source_dir.join("pkg_beta/sources/beta.move"),
+        );
 
         let output = replay_with_source(&sb, &source_dir, DIGEST);
         assert!(

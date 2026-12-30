@@ -995,4 +995,132 @@ mod replay_dir_cli {
             "relative --replay-dir was applied twice under the node folder"
         );
     }
+
+    #[test]
+    fn a_failed_sui_replay_that_left_a_trace_is_not_reused() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        let leftover = sb.bin.join("leftover.json.zst");
+        fs::copy(computation_trace(), &leftover).unwrap();
+        let good = sb.bin.join("good.json.zst");
+        // A later successful replay writes a different function name.
+        let text = concat!(
+            "{\"version\":3}\n",
+            "{\"OpenFrame\":{\"frame\":{\"frame_id\":1,\"function_name\":\"replayed_after_failure\",\"module\":{\"address\":\"0x2\",\"name\":\"coin\"},\"type_instantiation\":[],\"parameters\":[],\"return_types\":[],\"locals_types\":[],\"is_native\":false},\"gas_left\":1000}}\n",
+            "{\"CloseFrame\":{\"frame_id\":1,\"return_\":[],\"gas_left\":900}}\n",
+        );
+        let mut encoder = zstd::Encoder::new(fs::File::create(&good).unwrap(), 1).unwrap();
+        std::io::Write::write_all(&mut encoder, text.as_bytes()).unwrap();
+        encoder.finish().unwrap();
+        let stamp = sb.bin.join("replay-count");
+        fs::write(&stamp, b"0").unwrap();
+        write_script(
+            &sb.bin,
+            "sui",
+            &format!(
+                "case \"$1\" in\n\
+                 --version) echo 'sui 0.0.0-test'; exit 0 ;;\n\
+                 replay)\n\
+                   out=.; digest=\n\
+                   while [ $# -gt 0 ]; do\n\
+                     case \"$1\" in -o) out=\"$2\"; shift ;; --digest) digest=\"$2\"; shift ;; esac\n\
+                     shift\n\
+                   done\n\
+                   mkdir -p \"$out/$digest\"\n\
+                   n=$(cat '{stamp}')\n\
+                   n=$((n + 1))\n\
+                   echo \"$n\" > '{stamp}'\n\
+                   if [ \"$n\" = 1 ]; then\n\
+                     cp '{leftover}' \"$out/$digest/trace.json.zst\"\n\
+                     echo 'replay failed after writing the trace' >&2\n\
+                     exit 1\n\
+                   fi\n\
+                   cp '{good}' \"$out/$digest/trace.json.zst\"\n\
+                   exit 0 ;;\n\
+                 esac\nexit 2\n",
+                stamp = stamp.display(),
+                leftover = leftover.display(),
+                good = good.display()
+            ),
+        );
+        let first = sb.run(&[
+            "replay",
+            "--digest",
+            DIGEST,
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--out-dir",
+            sb.out.to_str().unwrap(),
+        ]);
+        assert!(
+            !first.status.success(),
+            "the first sui replay must fail; stderr: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let second_out = sb.kept.parent().unwrap().join("out-retry");
+        fs::create_dir_all(&second_out).unwrap();
+        let second = sb.run(&[
+            "replay",
+            "--digest",
+            DIGEST,
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--out-dir",
+            second_out.to_str().unwrap(),
+        ]);
+        assert!(
+            second.status.success(),
+            "the second run should replay again; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let names = function_names(&container(&second_out));
+        assert!(
+            names.iter().any(|n| n.ends_with("replayed_after_failure")),
+            "the leftover trace of the failed run was reused; {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.ends_with("test_computation")),
+            "the failed run's trace was converted; {names:?}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_sui_replay_is_not_treated_as_an_older_folder() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_sui(&sb);
+        let tx = sb.kept.join(DIGEST);
+        fs::create_dir_all(&tx).unwrap();
+        fs::copy(computation_trace(), tx.join("trace.json.zst")).unwrap();
+        fs::write(
+            tx.join("replay.in-progress"),
+            r#"{"network":"mainnet","transaction":"KeptDirNodeDigest","version":"KeptDirNodeDigest"}"#,
+        )
+        .unwrap();
+        let output = sb.run(&[
+            "replay",
+            "--digest",
+            DIGEST,
+            "--node",
+            "testnet",
+            "--replay-dir",
+            sb.kept.to_str().unwrap(),
+            "--out-dir",
+            sb.out.to_str().unwrap(),
+        ]);
+        assert!(
+            output.status.success(),
+            "an interrupted folder should be replayed again; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let names = function_names(&container(&sb.out));
+        assert!(
+            names.iter().any(|n| n.ends_with("asked_on_testnet")),
+            "the interrupted leftover was converted; {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.ends_with("test_computation")),
+            "the interrupted mainnet trace was reused; {names:?}"
+        );
+    }
 }

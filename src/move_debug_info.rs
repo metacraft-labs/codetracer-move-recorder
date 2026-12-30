@@ -44,7 +44,7 @@
 //! suffix stripped) so a real `sui move test --trace-execution`
 //! capture surfaces user-meaningful identifiers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -264,63 +264,6 @@ impl DebugInfo {
         }
     }
 
-    /// Load debug info of every package under `search_dirs`, keyed by
-    /// module address and name.  `--source-dir` uses this so two packages
-    /// that both define `pool` stay distinct, and so a directory that
-    /// holds several packages contributes all of them.
-    pub fn from_source_dirs(search_dirs: &[PathBuf]) -> Self {
-        let mut store = Self::empty();
-        for dir in search_dirs {
-            if dir.is_dir() {
-                store.load_source_packages(dir);
-            }
-        }
-        store
-    }
-
-    fn load_source_packages(&mut self, dir: &Path) {
-        let mut build_dirs = Vec::new();
-        if dir.join("build").is_dir() {
-            build_dirs.push(dir.join("build"));
-        }
-        for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
-            if entry.file_type().is_dir() && entry.file_name() == "build" {
-                let path = entry.path().to_path_buf();
-                if !build_dirs.iter().any(|seen| seen == &path) {
-                    build_dirs.push(path);
-                }
-            }
-        }
-        for build_dir in build_dirs {
-            let Ok(packages) = fs::read_dir(&build_dir) else {
-                continue;
-            };
-            for pkg in packages.flatten() {
-                let info_dir = pkg.path().join("debug_info");
-                if info_dir.is_dir() {
-                    self.load_from_info_dir_by_address(&info_dir);
-                }
-            }
-        }
-    }
-
-    fn load_from_info_dir_by_address(&mut self, info_dir: &Path) {
-        let Ok(entries) = fs::read_dir(info_dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some((address, module_name, info)) = parse_module_debug_json_with_address(&path)
-            {
-                self.by_package
-                    .insert((normalize_address(&address), module_name), info);
-            }
-        }
-    }
-
     /// Load the debug info of every package a `sui replay` run fetched.
     ///
     /// `sui replay --trace` writes, next to `trace.json.zst`, one
@@ -517,6 +460,115 @@ impl DebugInfo {
     /// Number of modules loaded, under either keying.
     pub fn module_count(&self) -> usize {
         self.modules.len() + self.by_package.len()
+    }
+
+    /// Replace or insert a package-qualified module.  `--source-dir` uses
+    /// this to put a matched local source module under the storage id the
+    /// trace records.
+    pub fn insert_package_module(
+        &mut self,
+        package: &str,
+        module_name: &str,
+        info: ModuleDebugInfo,
+    ) {
+        self.by_package
+            .insert((normalize_address(package), module_name.to_string()), info);
+    }
+
+    /// Package-qualified modules currently loaded.
+    pub fn package_modules(&self) -> impl Iterator<Item = (&(String, String), &ModuleDebugInfo)> {
+        self.by_package.iter()
+    }
+}
+
+/// One module loaded from a local `build/` tree, with the address the
+/// build recorded (`0x0` before a first publish).
+#[derive(Debug, Clone)]
+pub struct SourceModule {
+    pub address: String,
+    pub name: String,
+    pub info: ModuleDebugInfo,
+    /// Compiled module bytes, when `bytecode_modules/<name>.mv` sits beside
+    /// the debug info.  Used to compare instruction positions with the
+    /// disassembly `sui replay` writes.
+    pub bytecode: Option<PathBuf>,
+}
+
+impl ModuleDebugInfo {
+    /// Function indices, names and instruction pcs.  Two modules describe
+    /// the same bytecode when these tables are equal, even if one build
+    /// still names address `0x0` and the chain names the published id.
+    pub fn bytecode_shape(&self) -> BTreeMap<u64, (String, BTreeSet<u64>)> {
+        self.functions
+            .iter()
+            .map(|(index, function)| {
+                (
+                    *index,
+                    (
+                        function.name.clone(),
+                        function.pc_to_line.keys().copied().collect(),
+                    ),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Load every local package module under `search_dirs`.
+pub fn source_modules_from_dirs(search_dirs: &[PathBuf]) -> Vec<SourceModule> {
+    let mut modules = Vec::new();
+    for dir in search_dirs {
+        if dir.is_dir() {
+            collect_source_modules(dir, &mut modules);
+        }
+    }
+    modules
+}
+
+fn collect_source_modules(dir: &Path, modules: &mut Vec<SourceModule>) {
+    let mut build_dirs = Vec::new();
+    if dir.join("build").is_dir() {
+        build_dirs.push(dir.join("build"));
+    }
+    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_dir() && entry.file_name() == "build" {
+            let path = entry.path().to_path_buf();
+            if !build_dirs.iter().any(|seen| seen == &path) {
+                build_dirs.push(path);
+            }
+        }
+    }
+    for build_dir in build_dirs {
+        let Ok(packages) = fs::read_dir(&build_dir) else {
+            continue;
+        };
+        for pkg in packages.flatten() {
+            let info_dir = pkg.path().join("debug_info");
+            if !info_dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&info_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Some((address, name, info)) = parse_module_debug_json_with_address(&path) {
+                    let bytecode = info_dir
+                        .parent()
+                        .map(|pkg| pkg.join("bytecode_modules").join(format!("{name}.mv")))
+                        .filter(|path| path.is_file());
+                    modules.push(SourceModule {
+                        address,
+                        name,
+                        info,
+                        bytecode,
+                    });
+                }
+            }
+        }
     }
 }
 

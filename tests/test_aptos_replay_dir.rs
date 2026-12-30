@@ -1308,4 +1308,94 @@ mod replay_dir_cli {
             }
         }
     }
+
+    #[test]
+    fn convert_divergent_trace_refuses_another_version() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos_fails_once_then_succeeds(&sb);
+        let first_out = sb.out("out-failed");
+        let first = aptos_replay(&sb, "1", "mainnet", &first_out, &[]);
+        assert!(!first.status.success());
+
+        let second_out = sb.out("out-other-version");
+        let second = aptos_replay(
+            &sb,
+            FIXTURE_VERSION,
+            "mainnet",
+            &second_out,
+            &["--convert-divergent-trace"],
+        );
+        assert!(
+            !second.status.success(),
+            "converting a leftover from another version must fail; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        assert!(
+            stderr.contains('1') && stderr.contains(FIXTURE_VERSION),
+            "the error must name both versions; {stderr}"
+        );
+    }
+
+    #[test]
+    fn cached_aptos_modules_are_not_reused_for_another_version_without_the_trace() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos(&sb);
+        let first_out = sb.out("out-fixture");
+        let first = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &first_out, &[]);
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        fs::remove_file(sb.kept.join("trace.json")).unwrap();
+        assert!(
+            sb.kept
+                .join("0x0000000000000000000000000000000000000000000000000000000000000001")
+                .is_dir(),
+            "the first run must have cached modules"
+        );
+
+        let second_out = sb.out("out-version-1");
+        let second = aptos_replay(&sb, "1", "mainnet", &second_out, &[]);
+        assert!(
+            !second.status.success(),
+            "cached modules must not be reused for another version; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        assert!(
+            stderr.contains(FIXTURE_VERSION) && stderr.contains('1'),
+            "the error must name both versions; {stderr}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_aptos_replay_is_not_treated_as_an_older_folder() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        fake_aptos(&sb);
+        fs::write(sb.kept.join("trace.json"), version_one_trace()).unwrap();
+        fs::write(
+            sb.kept.join("replay.in-progress"),
+            format!(
+                "{{\"network\":\"mainnet\",\"transaction\":\"{FIXTURE_VERSION}\",\"version\":\"{FIXTURE_VERSION}\"}}"
+            ),
+        )
+        .unwrap();
+        let out = sb.out("out-interrupted");
+        let output = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &out, &[]);
+        assert!(
+            output.status.success(),
+            "an interrupted folder should be replayed again; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (names, _) = recording(&container(&out));
+        assert!(
+            names.iter().any(|n| n.contains("aptos_account::transfer")),
+            "the interrupted leftover was converted; {names:?}"
+        );
+    }
 }
