@@ -393,14 +393,20 @@ fn convert_events(
     // snapshot-based unit tests (which use `SourceMapResolver::empty`
     // against fixtures that have a `build/` tree) keep observing
     // the original `line == 1` entry seed.
-    let (first_step_path, first_step_line, first_step_column) = first_step(
+    let mapped_first_step = first_step(
         &events,
         source_map,
         &debug_info,
         options.resolve_pc_lines_from_debug_info,
         source_path,
-    )
-    .unwrap_or((source_path, 1, None));
+    );
+    // True only when a PC actually resolved to a source line.  A `.move`
+    // path alone is not a mapping: finished traces derive that suffix
+    // even when no debug info is present, and filtering then drops the
+    // stack values those recordings still need.
+    let source_mapping_available = mapped_first_step.is_some();
+    let (first_step_path, first_step_line, first_step_column) =
+        mapped_first_step.unwrap_or((source_path, 1, None));
 
     // Opt the writer into column-aware step encoding *before* the first
     // `start` / `register_step_with_column` call.  Sticky for the
@@ -884,10 +890,11 @@ fn convert_events(
             TraceEvent::Effect(effect) => {
                 // Filter VM stack temporaries (`stack_top`, `popped`, `%`-prefixed
                 // compiler temps) and redundant `Effect::Read` duplicates when
-                // stepping Move source lines via debug info, while preserving full
-                // stack/read visibility for bytecode disassembly (`.masm`) and
-                // non-debug-info traces.
+                // stepping Move source lines via a real mapping, while preserving
+                // full stack/read visibility for bytecode disassembly (`.masm`)
+                // and traces whose PCs never resolved to a source line.
                 let filter_vm_temps = options.resolve_pc_lines_from_debug_info
+                    && source_mapping_available
                     && prev_step_file
                         .as_deref()
                         .unwrap_or(source_path)
