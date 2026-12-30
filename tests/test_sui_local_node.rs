@@ -499,6 +499,7 @@ fn expected(n: u64, factor: u64, shift: i64) -> Expected {
         run_lines: vec![line(21), line(22), line(23), line(24), line(25)],
         add_up_values: BTreeMap::from([("n", vec![n.to_string()]), ("sum", sums), ("i", is)]),
         run_values: BTreeMap::from([
+            ("n", vec![n.to_string()]),
             ("total", vec![total.to_string()]),
             ("doubled", vec![doubled.to_string()]),
         ]),
@@ -517,7 +518,8 @@ fn folded(lines: impl Iterator<Item = i64>) -> Vec<i64> {
 }
 
 /// Every step of the package's functions is on the author's file, on the
-/// lines and with the values the source gives.
+/// lines and with the values the source gives, and each function's
+/// parameter stands on that function's own first step.
 fn assert_on_source(rec: &Recording, source_file: &Path, want: &Expected, what: &str) {
     let source = fs::canonicalize(source_file).unwrap();
     // Every step of add_up and run, and every step on the author's file.
@@ -527,7 +529,11 @@ fn assert_on_source(rec: &Recording, source_file: &Path, want: &Expected, what: 
     let ours: Vec<Step> = rec
         .steps
         .iter()
-        .filter(|s| s.function == "add_up" || s.function == "run" || Path::new(&s.path) == source)
+        .filter(|s| {
+            s.function == "add_up"
+                || s.function == "run"
+                || (Path::new(&s.path) == source && s.function != "<toplevel>")
+        })
         .map(|s| {
             let mut s = s.clone();
             if Path::new(&s.path) == source {
@@ -594,6 +600,12 @@ fn assert_on_source(rec: &Recording, source_file: &Path, want: &Expected, what: 
             values,
             "{what}: values of run's `{name}`"
         );
+    }
+    // Each function's parameter stands once on its own first step.
+    for f in ["run", "add_up"] {
+        let first = ours.iter().find(|s| s.function == f).unwrap();
+        let count = first.vars.iter().filter(|(n, _)| n == "n").count();
+        assert_eq!(count, 1, "{what}: `n` on {f}'s first step: {first:?}");
     }
     let events: Vec<(u64, u64)> = rec.doc["events"]
         .as_array()

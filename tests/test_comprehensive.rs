@@ -1604,10 +1604,10 @@ fn test_source_map_dedup_same_line_no_duplicate_steps() {
     // This should succeed - the converter deduplicates steps on the same line.
     //
     // The converter seeds `TraceWriter::start` with the first source
-    // line (line 5 here, from the explicit source map), so the entry
-    // step IS the first user-visible step.  Subsequent same-line
-    // instructions are deduplicated.  The next line change (pc=3,
-    // line=6) emits the second user-visible step.
+    // line (line 5 here, from the explicit source map); that entry step
+    // is `<toplevel>`'s.  `dedup_fn` then gets one step of its own on
+    // line 5 for pcs 0-2 (deduplicated), and the next line change
+    // (pc=3, line=6) emits the next.
     let events = run_converter_events(&trace, &source_map, "dedup.move");
     assert!(!events.is_empty());
 
@@ -1641,19 +1641,9 @@ fn test_source_map_dedup_same_line_no_duplicate_steps() {
         .collect();
 
     assert_eq!(
-        user_visible_lines.len(),
-        2,
-        "expected exactly 2 user-visible step lines (entry + dedup-collapsed instruction step), got {}: {:?}",
-        user_visible_lines.len(),
         user_visible_lines,
-    );
-    assert_eq!(
-        user_visible_lines[0], 5,
-        "first user-visible step (entry) should be on line 5"
-    );
-    assert_eq!(
-        user_visible_lines[1], 6,
-        "second user-visible step should be on line 6"
+        vec![5, 5, 6],
+        "the entry step, then dedup_fn's one step for line 5 (pcs 0-2 collapsed), then line 6",
     );
 }
 

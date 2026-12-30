@@ -307,14 +307,16 @@ fn each_step_lands_in_the_disassembly_of_the_package_that_ran() {
     let (info, _) = load(dir.path());
     let out = converted_bundle(info, &trace());
 
-    // The entry step is A's pc 0 (seeded by `start`); then A's pc 1, and
-    // B's pc 0 and 1, each on its own module's disassembly — the entry
-    // step too, not the primary path.
+    // The entry step is at A's pc 0 (seeded by `start`); then A's pc 0
+    // as the entry function's own step, A's pc 1, and B's pc 0 and 1,
+    // each on its own module's disassembly — the entry step too, not the
+    // primary path.
     let a = relative_mvb(PKG_A);
     let b = relative_mvb(PKG_B);
     assert_eq!(
         out.steps,
         vec![
+            (a.clone(), line_of(MVB_A, "LdU64")),
             (a.clone(), line_of(MVB_A, "LdU64")),
             (a.clone(), line_of(MVB_A, "StLoc")),
             (b.clone(), line_of(MVB_B, "LdU64")),
@@ -520,18 +522,19 @@ fn positions_reports_every_step_and_call_without_decoding_values() {
             )
         })
         .collect();
-    // The same four steps `each_step_lands_in_the_disassembly_of_the_package_that_ran`
+    // The same five steps `each_step_lands_in_the_disassembly_of_the_package_that_ran`
     // reads through the reader's bulk API.
     assert_eq!(
         steps,
         vec![
+            (relative_mvb(PKG_A), line_of(MVB_A, "LdU64")),
             (relative_mvb(PKG_A), line_of(MVB_A, "LdU64")),
             (relative_mvb(PKG_A), line_of(MVB_A, "StLoc")),
             (relative_mvb(PKG_B), line_of(MVB_B, "LdU64")),
             (relative_mvb(PKG_B), line_of(MVB_B, "StLoc")),
         ]
     );
-    assert_eq!(doc["steps"].as_u64(), Some(4));
+    assert_eq!(doc["steps"].as_u64(), Some(5));
     // Calls: the toplevel frame, f and g, entered in that order.
     let names: Vec<&str> = doc["calls"]
         .as_array()

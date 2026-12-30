@@ -357,12 +357,15 @@ fn the_trace_starts_in_the_entry_functions_file_at_its_line_and_column() {
         Some(&("shop.move".to_string(), line as u64, column as u64)),
         "{steps:?}"
     );
-    // That step stands for the instruction, which adds no second step.
+    // That step is the trace start's; the entry function's first
+    // instruction has a step of its own at the same position (where its
+    // arguments stand), and adds no third.
     assert_eq!(
         steps.iter().filter(|s| s.0 == "shop.move").count(),
-        1,
+        2,
         "{steps:?}"
     );
+    assert_eq!(steps[0], steps[1], "{steps:?}");
     // CONTROL: a start written at column 1 or on the recorded file is
     // distinguishable from the expected position.
     assert_ne!(column, 1);

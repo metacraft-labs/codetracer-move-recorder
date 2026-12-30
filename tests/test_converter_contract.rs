@@ -236,9 +236,10 @@ fn a_caller_resuming_on_the_line_its_callee_ended_on_gets_a_fresh_step() {
         close(1),
     ]);
     let events = convert_with(&trace, &source_map, ConverterOptions::default());
-    // The entry step (line 10) is the trace start; then the callee's line
-    // and the caller's resumed line.
-    assert_eq!(step_lines(&events), vec![10, 10]);
+    // The entry step (line 10) is the trace start's, not in this list;
+    // then the caller's own first step, the callee's line and the
+    // caller's resumed line.
+    assert_eq!(step_lines(&events), vec![10, 10, 10]);
 }
 
 // ---------------------------------------------------------------------------

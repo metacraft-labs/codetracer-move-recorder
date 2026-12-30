@@ -134,9 +134,9 @@ fn test_move_to_ct_step_mapping() {
     // GUI-Test-Stabilization-2026-05 M5 / `first_step_line` in
     // `src/converter.rs`).  Consequence: under
     // `NonStreamingTraceWriter` (which does *not* emit a Step from
-    // `start`) only lines 4..=7 surface as explicit instruction Step
-    // events; line 3 is recorded as the toplevel function's line in
-    // the `Function` event.
+    // `start`) line 3 is recorded as the toplevel function's line in
+    // the `Function` event, and the entry function's first instruction
+    // still gets a step of its own on line 3, where its arguments stand.
     let instruction_step_lines: Vec<i64> = step_lines
         .iter()
         .copied()
@@ -161,11 +161,10 @@ fn test_move_to_ct_step_mapping() {
         "should have steps (or entry-step seed) for lines 3 through 7"
     );
 
-    // Verify the instruction-derived steps appear in sequential order
-    // (post-entry-step).
+    // Verify the instruction-derived steps appear in sequential order.
     assert_eq!(
         instruction_step_lines,
-        vec![4, 5, 6, 7],
+        vec![3, 4, 5, 6, 7],
         "instruction steps should appear in sequential order"
     );
 

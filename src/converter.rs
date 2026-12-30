@@ -498,12 +498,11 @@ fn convert_events(
     // crossing a call boundary does not spuriously fire (or suppress) a
     // backward-jump step in the caller.
     //
-    // `prev_line` is *seeded* to the line we just gave `TraceWriter::start`
-    // so the converter does not re-register a fresh step at that same
-    // line on the first Instruction it processes — the synthetic
-    // start-step would otherwise be followed by a duplicate at the
-    // identical source line, splitting the variables across two
-    // half-empty steps.
+    // `prev_line` is *seeded* to the line we just gave `TraceWriter::start`,
+    // for an instruction that comes before any frame opens.  The first
+    // `OpenFrame` resets it like every other: the start step is
+    // `<toplevel>`'s, and the entry function needs a step of its own for
+    // its arguments, even on the same line.
     let mut prev_line: Option<u32> = Some(first_step_line);
     let mut prev_pc: Option<u64> = None;
     // The FILE of the last emitted step, where a step's file can differ
@@ -544,14 +543,6 @@ fn convert_events(
     let mut prev_instruction: Option<String> = None;
     let mut last_popped_value: Option<SerializableMoveValue> = None;
 
-    // Track whether we have already crossed at least one OpenFrame.
-    // The *very first* OpenFrame in the trace is the toplevel entry
-    // frame; resetting `prev_line` for it would discard the
-    // `first_step_line` seed and force a duplicate step at the entry
-    // line.  Subsequent OpenFrame events are nested calls and must
-    // still reset (their PC stream starts fresh at 0 with no relation
-    // to the caller's prior line).
-    let mut first_open_frame_seen = false;
     // Index of the programmable-transaction-block command now running;
     // advanced as each command's `External` end marker is seen.
     let mut ptb_command: usize = 0;
@@ -561,18 +552,16 @@ fn convert_events(
             TraceEvent::OpenFrame { frame, .. } => {
                 current_module = Some(frame.module.name.clone());
                 frame_stack.push(FrameKey::of(frame));
-                // Reset per-frame step bookkeeping for *nested* frames:
-                // a backward-pc relative to the caller's last
-                // instruction is meaningless for the callee, and the
-                // callee's first instruction must always get a step.
-                // The *toplevel* frame keeps the seeded `prev_line` so
-                // the synthetic entry step (registered by
-                // `TraceWriter::start` above) is not duplicated by a
-                // same-line `register_step` immediately after.
-                if first_open_frame_seen {
-                    prev_line = None;
-                }
-                first_open_frame_seen = true;
+                // Reset per-frame step bookkeeping: a backward-pc
+                // relative to the caller's last instruction is
+                // meaningless for the callee, and the callee's first
+                // instruction must always get a step.  The first frame
+                // too: the entry step `TraceWriter::start` registered
+                // belongs to `<toplevel>`, so without a step of its own
+                // the entry function's arguments, staged for its first
+                // step, would land on the first step of the function it
+                // calls.
+                prev_line = None;
                 prev_pc = None;
                 prev_step_file = None;
 

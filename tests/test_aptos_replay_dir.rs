@@ -214,8 +214,18 @@ fn each_instruction_steps_on_its_disassembly_line() {
     let instructions = instruction_count(&trace);
 
     // Every instruction is its own line of its disassembly, so every
-    // instruction is a step: none is dropped and none is invented.
-    assert_eq!(bundle.steps.len(), instructions, "one step per instruction");
+    // instruction is a step: none is dropped and none is invented.  The
+    // one more is the trace's start step, `<toplevel>`'s, at the entry
+    // function's first instruction.
+    assert_eq!(
+        bundle.steps.len(),
+        instructions + 1,
+        "one step per instruction"
+    );
+    assert_eq!(
+        bundle.steps[0], bundle.steps[1],
+        "the start step is at the first instruction"
+    );
 
     // Every step is on a framework disassembly, recorded relative to the
     // replay directory, at a line that exists in it.
