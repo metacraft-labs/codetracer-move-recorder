@@ -24,7 +24,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::prerequisites::require_ct_print;
@@ -167,10 +167,12 @@ fn record_creates_output_files() {
 ///    `<package_root>/build/<PackageName>/debug_info/<Module>.json` is
 ///    available (see `crate::move_debug_info`); for hand-rolled NDJSON
 ///    fixtures without a `build/` directory the recorder falls back to
-///    synthetic `local_<N>` slot names.  Stack pushes/pops surface as
-///    `stack_top` / `popped` regardless.  Each binding must surface in
-///    the trace as a step variable with a decoded `Int` ValueRecord
-///    whose `i` field matches the literal value from the source program.
+///    synthetic `local_<N>` slot names.  With debug-info source-line
+///    stepping, VM stack temporaries (`stack_top` / `popped`) are
+///    filtered and the source locals carry the values.  Each binding
+///    must surface in the trace as a step variable with a decoded `Int`
+///    ValueRecord whose `i` field matches the literal value from the
+///    source program.
 ///
 /// Pre-2026-05-08 the recorder shipped a `--format json` mode and a
 /// trace.json file was written directly.  The convention now mandates
@@ -375,6 +377,43 @@ fn test_recorded_trace_via_ct_print_json() {
         call_sequence
     );
 
+    // ----- Step lines: the body of `test_computation` -----------------
+    // `record <trace-file>` must map bytecode PCs through the package
+    // debug info, the same way `record <file.move>` does.  The fixture
+    // body occupies lines 136–144 of `flow_test.move` (line 143 is a
+    // comment).  A recording that never consults debug info collapses
+    // to a single step on line 1.
+    let step_lines: Vec<i64> = events
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .filter_map(|e| e["line"].as_i64())
+        .collect();
+    let unique_step_lines: Vec<i64> = {
+        let mut lines = step_lines.clone();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    };
+    assert_eq!(
+        step_lines.len(),
+        9,
+        "expected 9 steps for test_computation; got lines {step_lines:?}"
+    );
+    assert_eq!(
+        unique_step_lines,
+        vec![136, 137, 138, 139, 140, 141, 142, 144],
+        "steps must land on the real source lines of test_computation, not line 1; got {step_lines:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "step"
+                && e["function"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with("test_computation"))
+        }),
+        "expected at least one step inside `test_computation`; events={events:?}"
+    );
+
     // ----- Exact decoded variable values ------------------------------
     // Collect every (varname, i64) pair surfaced by step events whose
     // value decoded as `Int`.  Move recorders also emit `Raw` payloads
@@ -419,10 +458,10 @@ fn test_recorded_trace_via_ct_print_json() {
     //   slot 1 (`doubled`)  = 84
     //   slot 2 (`sum_val`)  = 42
     // (`b = 32` is consumed before being stored back into a
-    //  long-lived slot, so it surfaces only via the stack stream below.
-    //  `final_result = 94` similarly is computed and immediately fed
-    //  into the assert, so it surfaces via the stack stream rather than
-    //  a dedicated local write.)
+    //  long-lived slot.  `final_result = 94` is computed and immediately
+    //  fed into the assert.  Debug-info source-line stepping filters
+    //  the VM `stack_top` / `popped` temporaries, so those two
+    //  intermediates are not required here.)
     let expected_locals: &[(&str, i64)] = &[("a", 10), ("sum_val", 42), ("doubled", 84)];
     for (name, value) in expected_locals {
         assert!(
@@ -431,24 +470,13 @@ fn test_recorded_trace_via_ct_print_json() {
              observed = {observed_vars:?}"
         );
     }
-
-    // The full canonical value sequence (10, 32, 42, 84, 94) must
-    // surface across the stack-track variables.  This pins down the
-    // intermediate values that aren't bound to long-lived locals — in
-    // particular `b = 32` and `final_result = 94`.  We require each
-    // value to appear at least once in `stack_top` or `popped`.
-    let stack_values: Vec<i64> = observed_vars
-        .iter()
-        .filter(|(n, _)| n == "stack_top" || n == "popped")
-        .map(|(_, v)| *v)
-        .collect();
-    for expected in [10_i64, 32, 42, 84, 94] {
-        assert!(
-            stack_values.contains(&expected),
-            "expected canonical value {expected} to surface in \
-             stack_top/popped stream; observed stack values = {stack_values:?}"
-        );
-    }
+    assert!(
+        observed_vars
+            .iter()
+            .all(|(n, _)| n != "stack_top" && n != "popped"),
+        "debug-info source-line stepping filters VM stack temporaries; \
+         observed = {observed_vars:?}"
+    );
 }
 
 // ===========================================================================
@@ -623,5 +651,571 @@ fn test_help_mentions_ct_print() {
     assert!(
         help.contains("ct print"),
         "--help must mention `ct print` as the conversion tool; got:\n{help}"
+    );
+}
+
+// ===========================================================================
+// `record` CLI: source lines, module selection, empty traces
+// ===========================================================================
+
+fn flow_test_package_dir() -> PathBuf {
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-programs/move/flow_test"
+    ))
+}
+
+fn flow_test_abilities_trace_fixture() -> PathBuf {
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-programs/move/flow_test/traces/\
+         flow_test__flow_test__test_abilities.json.zst"
+    ))
+}
+
+fn find_ct_file(out_dir: &Path) -> PathBuf {
+    std::fs::read_dir(out_dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", out_dir.display()))
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "ct"))
+        .unwrap_or_else(|| panic!("expected a .ct container in {}", out_dir.display()))
+}
+
+fn ct_print_full(test_name: &str, ct_path: &Path) -> serde_json::Value {
+    let ct_print = require_ct_print(test_name);
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(ct_path)
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON")
+}
+
+fn step_lines(doc: &serde_json::Value) -> Vec<i64> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .filter_map(|e| e["line"].as_i64())
+        .collect()
+}
+
+fn recorded_functions(doc: &serde_json::Value) -> Vec<String> {
+    doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Copy the checked-in `flow_test` package layout a `record <file.move>`
+/// conversion needs (manifest, sources, debug info) into `dest`.
+fn copy_flow_test_package_skeleton(dest: &Path) {
+    let src = flow_test_package_dir();
+    std::fs::create_dir_all(dest.join("sources")).unwrap();
+    std::fs::create_dir_all(dest.join("build/flow_test/debug_info")).unwrap();
+    std::fs::create_dir_all(dest.join("traces")).unwrap();
+    std::fs::copy(src.join("Move.toml"), dest.join("Move.toml")).unwrap();
+    std::fs::copy(
+        src.join("sources/flow_test.move"),
+        dest.join("sources/flow_test.move"),
+    )
+    .unwrap();
+    std::fs::copy(
+        src.join("sources/abilities_test.move"),
+        dest.join("sources/abilities_test.move"),
+    )
+    .unwrap();
+    std::fs::copy(
+        src.join("build/flow_test/debug_info/flow_test.json"),
+        dest.join("build/flow_test/debug_info/flow_test.json"),
+    )
+    .unwrap();
+}
+
+/// A Move CLI stand-in: `record <file.move>` always runs
+/// `<cli> move test --trace --path <pkg>`.  The tests plant the traces
+/// themselves, so the stub only has to succeed and leave `traces/` alone.
+fn write_stub_move_cli(dir: &Path) -> PathBuf {
+    let path = dir.join("stub-move-cli");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\n# Accept `move test --trace --path <pkg>` and succeed.\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    path
+}
+
+fn record_move_with_stub(
+    package: &Path,
+    source: &Path,
+    out_dir: &Path,
+    stub_cli: &Path,
+) -> std::process::Output {
+    cargo_bin()
+        .args(["record", "--out-dir"])
+        .arg(out_dir)
+        .arg(source)
+        .env("CODETRACER_MOVE_CLI", stub_cli)
+        .env_remove("CODETRACER_MOVE_RECORDER_DISABLED")
+        .env_remove("CODETRACER_MOVE_RECORDER_OUT_DIR")
+        .current_dir(package)
+        .output()
+        .expect("failed to run recorder")
+}
+
+/// A finished Sui trace recorded with `--source` pointing at the module
+/// must step on that module's real source lines and name the function
+/// the trace actually ran.
+#[test]
+fn record_finished_trace_steps_on_source_lines_of_recorded_function() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("traces");
+
+    let output = cargo_bin()
+        .args(["record", "--out-dir"])
+        .arg(&out_dir)
+        .args(["--source"])
+        .arg(flow_test_source_path())
+        .arg(flow_test_trace_fixture())
+        .env_remove("CODETRACER_MOVE_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run recorder");
+    assert!(
+        output.status.success(),
+        "record of the finished computation trace should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_finished_trace_steps_on_source_lines_of_recorded_function",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "expected recorded function test_computation; got {functions:?}"
+    );
+    assert!(
+        !functions.iter().any(|f| f.ends_with("test_abilities")),
+        "finished computation trace must not record test_abilities; got {functions:?}"
+    );
+
+    let lines = step_lines(&doc);
+    let mut unique = lines.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        lines.len(),
+        9,
+        "expected 9 steps on the computation body; got {lines:?}"
+    );
+    assert_eq!(
+        unique,
+        vec![136, 137, 138, 139, 140, 141, 142, 144],
+        "steps must use debug-info source lines 136-144; got {lines:?}"
+    );
+}
+
+/// Synthetic NDJSON with no package `build/` debug info must still
+/// convert: the recorder falls back to line 1 rather than refusing.
+#[test]
+fn record_trace_without_debug_info_still_converts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let trace_file = tmp.path().join("dummy_trace.json");
+    let trace_data = "{\"version\":3}\n{\"OpenFrame\":{\"frame\":{\"frame_id\":1,\"function_name\":\"main\",\"module\":{\"address\":\"0x0\",\"name\":\"test\"},\"type_instantiation\":[],\"parameters\":[],\"return_types\":[],\"locals_types\":[],\"is_native\":false},\"gas_left\":1000}}\n{\"Instruction\":{\"type_parameters\":[],\"pc\":0,\"gas_left\":990,\"instruction\":\"LdU64(1)\"}}\n{\"CloseFrame\":{\"frame_id\":1,\"return_\":[],\"gas_left\":900}}\n";
+    std::fs::write(&trace_file, trace_data).expect("write dummy trace");
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = cargo_bin()
+        .args(["record", "--out-dir"])
+        .arg(&out_dir)
+        .arg(&trace_file)
+        .output()
+        .expect("failed to run recorder");
+    assert!(
+        output.status.success(),
+        "a trace without debug info must still convert; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_trace_without_debug_info_still_converts",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("main")),
+        "expected recorded function main; got {functions:?}"
+    );
+    let lines = step_lines(&doc);
+    assert!(
+        !lines.is_empty(),
+        "conversion without debug info must still emit steps; counts={}",
+        doc["counts"]
+    );
+    assert!(
+        lines.iter().all(|&line| line == 1),
+        "without debug info every step stays on line 1; got {lines:?}"
+    );
+}
+
+/// `--source` pointing at a path that is not the traced module's file
+/// still converts.  Debug-info discovery walks up from `--source`; a
+/// path outside any package `build/` tree cannot resolve PCs, so steps
+/// stay on line 1 and the recording is named after the given path.
+#[test]
+fn record_source_path_that_does_not_fit_the_trace_still_converts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let unrelated = tmp.path().join("unrelated.move");
+    std::fs::write(&unrelated, "module other::unrelated {}\n").unwrap();
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = cargo_bin()
+        .args(["record", "--out-dir"])
+        .arg(&out_dir)
+        .args(["--source"])
+        .arg(&unrelated)
+        .arg(flow_test_trace_fixture())
+        .output()
+        .expect("failed to run recorder");
+    assert!(
+        output.status.success(),
+        "--source that does not fit the trace must still convert; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_source_path_that_does_not_fit_the_trace_still_converts",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "the trace still records test_computation; got {functions:?}"
+    );
+    let paths: Vec<&str> = doc["paths"]
+        .as_array()
+        .expect("paths array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        paths.iter().any(|p| p.ends_with("unrelated.move")),
+        "the recording is anchored on the --source path; got {paths:?}"
+    );
+    let lines = step_lines(&doc);
+    assert!(
+        !lines.is_empty(),
+        "conversion with a misfit --source must still emit steps"
+    );
+    assert!(
+        lines.iter().all(|&line| line == 1),
+        "a --source path outside the traced package cannot resolve debug-info lines; got {lines:?}"
+    );
+}
+
+/// `--source` naming a different module in the same package still
+/// finds that package's `build/` debug info, so PCs resolve to the
+/// traced module's real source lines even though the recording's
+/// primary path is the `--source` file.
+#[test]
+fn record_source_of_another_module_in_the_same_package_still_maps_lines() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("ct-traces");
+    let other_module = flow_test_package_dir().join("sources/abilities_test.move");
+
+    let output = cargo_bin()
+        .args(["record", "--out-dir"])
+        .arg(&out_dir)
+        .args(["--source"])
+        .arg(&other_module)
+        .arg(flow_test_trace_fixture())
+        .output()
+        .expect("failed to run recorder");
+    assert!(
+        output.status.success(),
+        "--source of another module in the same package must still convert; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_source_of_another_module_in_the_same_package_still_maps_lines",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "the trace still records test_computation; got {functions:?}"
+    );
+    let lines = step_lines(&doc);
+    let mut unique = lines.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique,
+        vec![136, 137, 138, 139, 140, 141, 142, 144],
+        "package debug info still maps the computation trace; got {lines:?}"
+    );
+}
+
+/// A trace that is only the `{"version":3}` header has no execution.
+/// `replay` refuses that input with `NO-TRACE-EVENTS`; `record` must
+/// give the same refusal and write no recording.
+#[test]
+fn record_header_only_trace_is_refused_with_no_trace_events() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let trace_file = tmp.path().join("header_only.json");
+    std::fs::write(&trace_file, "{\"version\":3}\n").unwrap();
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = cargo_bin()
+        .args(["record", "--out-dir"])
+        .arg(&out_dir)
+        .arg(&trace_file)
+        .output()
+        .expect("failed to run recorder");
+    assert!(
+        !output.status.success(),
+        "header-only trace must be refused; stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("NO-TRACE-EVENTS"),
+        "refusal must carry the same NO-TRACE-EVENTS token as replay; stderr:\n{stderr}"
+    );
+    let wrote_ct = out_dir.exists()
+        && std::fs::read_dir(&out_dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .any(|e| e.path().extension().is_some_and(|ext| ext == "ct"))
+            })
+            .unwrap_or(false);
+    assert!(
+        !wrote_ct,
+        "a refused header-only trace must not leave a .ct recording"
+    );
+}
+
+/// `record <file.move>` must pick the trace whose module component
+/// equals the source stem.  Filenames are `<pkg>__<module>__<test>`,
+/// so a substring match on the package/module name `flow_test` also
+/// hits `flow_test__abilities_test__…` and records the wrong module.
+#[test]
+fn record_move_selects_trace_whose_module_matches_the_source() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("pkg");
+    copy_flow_test_package_skeleton(&package);
+    // Decoy first in lexicographic order: its name CONTAINS `flow_test`
+    // (the package) while its module is `abilities_test`.
+    std::fs::copy(
+        flow_test_abilities_trace_fixture(),
+        package.join("traces/flow_test__abilities_test__test_abilities.json.zst"),
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_trace_fixture(),
+        package.join("traces/flow_test__flow_test__test_computation.json.zst"),
+    )
+    .unwrap();
+    let stub = write_stub_move_cli(tmp.path());
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = record_move_with_stub(
+        &package,
+        &package.join("sources/flow_test.move"),
+        &out_dir,
+        &stub,
+    );
+    assert!(
+        output.status.success(),
+        "record flow_test.move should succeed when exactly one trace matches that module; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_move_selects_trace_whose_module_matches_the_source",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "recording flow_test.move must run test_computation, not another module's test; got {functions:?}"
+    );
+    assert!(
+        !functions.iter().any(|f| f.ends_with("test_abilities")),
+        "must not record the abilities_test module's trace; got {functions:?}"
+    );
+    let lines = step_lines(&doc);
+    let mut unique = lines.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique,
+        vec![136, 137, 138, 139, 140, 141, 142, 144],
+        "selected computation trace must step on lines 136-144; got {lines:?}"
+    );
+}
+
+/// Aptos / Move-CLI traces are named `<address>__<module>__<test>`.
+/// The module component is still the second `__` field and must match
+/// the source stem exactly.
+#[test]
+fn record_move_selects_aptos_named_trace_by_exact_module() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("pkg");
+    copy_flow_test_package_skeleton(&package);
+    // Decoy sorts first and CONTAINS `flow_test` in the test name, while
+    // its module component is `aaa`.  A substring match records it.
+    std::fs::copy(
+        flow_test_abilities_trace_fixture(),
+        package.join("traces/0xabc__aaa__flow_test.json.zst"),
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_trace_fixture(),
+        package.join("traces/0xabc__flow_test__test_computation.json.zst"),
+    )
+    .unwrap();
+    let stub = write_stub_move_cli(tmp.path());
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = record_move_with_stub(
+        &package,
+        &package.join("sources/flow_test.move"),
+        &out_dir,
+        &stub,
+    );
+    assert!(
+        output.status.success(),
+        "record flow_test.move should accept Aptos-style trace names; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_move_selects_aptos_named_trace_by_exact_module",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_computation")),
+        "Aptos-named traces must select module flow_test; got {functions:?}"
+    );
+    assert!(
+        !functions.iter().any(|f| f.ends_with("test_abilities")),
+        "must not record 0xabc__aaa__flow_test when flow_test.move was asked for; got {functions:?}"
+    );
+    let lines = step_lines(&doc);
+    assert!(
+        lines.iter().any(|&line| (136..=144).contains(&line)),
+        "Aptos-named computation trace must step on the real source lines; got {lines:?}"
+    );
+}
+
+/// Asking for `abilities_test.move` must not pick a `flow_test` trace
+/// just because both names share a package prefix.
+#[test]
+fn record_move_selects_abilities_module_rather_than_package_name_substring() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("pkg");
+    copy_flow_test_package_skeleton(&package);
+    std::fs::copy(
+        flow_test_trace_fixture(),
+        package.join("traces/flow_test__flow_test__test_computation.json.zst"),
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_abilities_trace_fixture(),
+        package.join("traces/flow_test__abilities_test__test_abilities.json.zst"),
+    )
+    .unwrap();
+    let stub = write_stub_move_cli(tmp.path());
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = record_move_with_stub(
+        &package,
+        &package.join("sources/abilities_test.move"),
+        &out_dir,
+        &stub,
+    );
+    assert!(
+        output.status.success(),
+        "record abilities_test.move should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = ct_print_full(
+        "record_move_selects_abilities_module_rather_than_package_name_substring",
+        &find_ct_file(&out_dir),
+    );
+    let functions = recorded_functions(&doc);
+    assert!(
+        functions.iter().any(|f| f.ends_with("test_abilities")),
+        "recording abilities_test.move must run test_abilities; got {functions:?}"
+    );
+    assert!(
+        !functions.iter().any(|f| f.ends_with("test_computation")),
+        "must not record the flow_test module when abilities_test.move was asked for; got {functions:?}"
+    );
+}
+
+/// When several tests of the requested module remain, `record` cannot
+/// guess which one the caller meant.  The repository documents no
+/// other rule, so the command fails and lists the matching traces.
+#[test]
+fn record_move_several_tests_of_module_lists_them() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("pkg");
+    copy_flow_test_package_skeleton(&package);
+    std::fs::copy(
+        flow_test_trace_fixture(),
+        package.join("traces/flow_test__flow_test__test_computation.json.zst"),
+    )
+    .unwrap();
+    std::fs::copy(
+        flow_test_abilities_trace_fixture(),
+        package.join("traces/flow_test__flow_test__test_abilities.json.zst"),
+    )
+    .unwrap();
+    let stub = write_stub_move_cli(tmp.path());
+    let out_dir = tmp.path().join("ct-traces");
+
+    let output = record_move_with_stub(
+        &package,
+        &package.join("sources/flow_test.move"),
+        &out_dir,
+        &stub,
+    );
+    assert!(
+        !output.status.success(),
+        "several tests of the same module must be refused; stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("flow_test__flow_test__test_computation.json.zst"),
+        "error must list the computation trace; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("flow_test__flow_test__test_abilities.json.zst"),
+        "error must list the abilities trace of the same module; stderr:\n{stderr}"
     );
 }
