@@ -645,6 +645,15 @@ fn bind_source_dir(
                 );
                 continue;
             };
+            if source.unplaced_positions > 0 {
+                eprintln!(
+                    "[codetracer-move-recorder] warning: 0x{package}::{name}: {} positions {} \
+                     instructions in files its build no longer holds; not used",
+                    source.describe(),
+                    source.unplaced_positions
+                );
+                continue;
+            }
             if !source.source_is_the_built_text {
                 eprintln!(
                     "[codetracer-move-recorder] warning: 0x{package}::{name}: {} is not the text \

@@ -571,3 +571,97 @@ Constants [
         assert!(BytecodeShape::of_disassembly("add_up(Arg0: u64): u64 {\n\t0: Ret\n}\n").is_none());
     }
 }
+
+// ---- --source-dir: code inlined from another file ----
+
+mod inlined_code {
+    use codetracer_move_recorder::move_debug_info::source_modules_from_dirs;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::path::Path;
+
+    const OWN: &str =
+        "module 0x0::m {\n    fun f(v: vector<u64>) {\n        v.do!(|x| g(x));\n    }\n}\n";
+    const MACROS: &str = "module std::vector {\n    public macro fun do<$T>($v: vector<$T>, $f: |$T|) {\n        let mut v = $v;\n        while (!v.is_empty()) $f(v.pop_back());\n    }\n}\n";
+
+    fn hash(text: &str) -> String {
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// A package whose `f` has pc 0 in its own file (line 3) and pc 1
+    /// inlined from the macro's body (line 4 of `vector.move`).
+    fn package(root: &Path, keep_copy: bool) {
+        let build = root.join("build/p");
+        fs::create_dir_all(root.join("sources")).unwrap();
+        fs::create_dir_all(build.join("debug_info")).unwrap();
+        fs::create_dir_all(build.join("sources/dependencies/MoveStdlib")).unwrap();
+        fs::write(root.join("sources/m.move"), OWN).unwrap();
+        fs::write(build.join("sources/m.move"), OWN).unwrap();
+        if keep_copy {
+            fs::write(
+                build.join("sources/dependencies/MoveStdlib/vector.move"),
+                MACROS,
+            )
+            .unwrap();
+        }
+        let at = |text: &str, needle: &str| text.find(needle).unwrap();
+        let own = hash(OWN);
+        let other = hash(MACROS);
+        let json = serde_json::json!({
+            "from_file_path": root.join("sources/m.move"),
+            "definition_location": {"file_hash": own, "start": 7, "end": 13},
+            "module_name": ["0000000000000000000000000000000000000000000000000000000000000000", "m"],
+            "function_map": {"0": {
+                "definition_location": {"file_hash": own, "start": at(OWN, "f("), "end": at(OWN, "f(") + 1},
+                "parameters": [["v#0#0", {"file_hash": own, "start": 0, "end": 1}]],
+                "locals": [],
+                "code_map": {
+                    "0": {"file_hash": own, "start": at(OWN, "v.do!"), "end": at(OWN, "v.do!") + 5},
+                    "1": {"file_hash": other, "start": at(MACROS, "while"), "end": at(MACROS, "while") + 5},
+                }
+            }}
+        });
+        fs::write(build.join("debug_info/m.json"), json.to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_inlined_position_names_its_own_file_and_line() {
+        let dir = tempfile::tempdir().unwrap();
+        package(dir.path(), true);
+        let modules = source_modules_from_dirs(&[dir.path().to_path_buf()]);
+        assert_eq!(modules.len(), 1);
+        let m = &modules[0];
+        assert_eq!(m.unplaced_positions, 0);
+        let f = &m.info.functions[&0];
+        assert_eq!(f.pc_to_line(0), Some(3));
+        assert_eq!(f.pc_path(0), None, "pc 0 is in the module's own file");
+        assert_eq!(
+            f.pc_to_line(1),
+            Some(4),
+            "the macro body's line in its own file"
+        );
+        let path = f.pc_path(1).expect("pc 1 is in another file");
+        assert!(
+            path.ends_with("dependencies/MoveStdlib/vector.move"),
+            "{path:?}"
+        );
+        assert!(m.info.other_sources.iter().any(|(p, _)| p == path));
+    }
+
+    #[test]
+    fn an_inlined_position_whose_file_is_gone_is_counted_not_placed() {
+        let dir = tempfile::tempdir().unwrap();
+        package(dir.path(), false);
+        let modules = source_modules_from_dirs(&[dir.path().to_path_buf()]);
+        let m = &modules[0];
+        assert_eq!(m.unplaced_positions, 1);
+        let f = &m.info.functions[&0];
+        // Not on line 4 of the module's own file, which is `}`.
+        assert_eq!(f.pc_to_line(1), None);
+        // CONTROL: the own-file position is still there.
+        assert_eq!(f.pc_to_line(0), Some(3));
+    }
+}

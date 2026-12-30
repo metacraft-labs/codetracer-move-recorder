@@ -498,6 +498,10 @@ pub struct SourceModule {
     /// the build recorded (`definition_location.file_hash`).  A file edited
     /// after the build would put every step on a wrong line.
     pub source_is_the_built_text: bool,
+    /// Instruction positions in another file (a macro's body inlined from
+    /// a dependency) whose text the build no longer has.  A module with
+    /// any is not used: those steps would have no line.
+    pub unplaced_positions: usize,
 }
 
 impl SourceModule {
@@ -525,8 +529,11 @@ impl SourceModule {
 /// `use` and `friend` lines and comments.  Those carry addresses, which a
 /// first publish changes from `0x0` to the published id, and nothing that
 /// runs.  A local or parameter name in an instruction operand is set
-/// aside too (`CopyLoc[1](i#1#0: u64)` against `CopyLoc[1](loc0: u64)`),
-/// because the chain's bytecode keeps no names.
+/// aside too (`CopyLoc[1](i#1#0: u64)` against `CopyLoc[1](loc0: u64)`).
+/// Signatures and local declarations are compared as written: both
+/// sides come from `sui` disassembling bytecode without a source map,
+/// which names parameters `Arg<i>` and locals `loc<i>`, so a build's
+/// source names never reach them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BytecodeShape {
     /// The function table: names in definition order.
@@ -684,7 +691,9 @@ fn collect_source_modules(dir: &Path, modules: &mut Vec<SourceModule>) {
                 if path.extension().and_then(|s| s.to_str()) != Some("json") {
                     continue;
                 }
-                if let Some((address, name, info)) = parse_module_debug_json_with_address(&path) {
+                if let Some((address, name, info, unplaced_positions)) =
+                    parse_module_debug_json_with_address(&path)
+                {
                     let bytecode = info_dir
                         .parent()
                         .map(|pkg| pkg.join("bytecode_modules").join(format!("{name}.mv")))
@@ -697,6 +706,7 @@ fn collect_source_modules(dir: &Path, modules: &mut Vec<SourceModule>) {
                         bytecode,
                         debug_info: path.clone(),
                         source_is_the_built_text,
+                        unplaced_positions,
                     });
                 }
             }
@@ -741,8 +751,15 @@ fn parse_replay_module(
 
     let source_text = String::from_utf8(source_bytes)
         .map_err(|e| unreadable(format!("{}: {e}", mvb.display())))?;
-    build_module(raw, &source_text, Some(recorded_path))
-        .ok_or_else(|| unreadable("debug info names no module".to_string()))
+    let mut unplaced = 0;
+    build_module(
+        raw,
+        &source_text,
+        Some(recorded_path),
+        &mut |_| None,
+        &mut unplaced,
+    )
+    .ok_or_else(|| unreadable("debug info names no module".to_string()))
 }
 
 /// A module's disassembly as [`parse_aptos_disassembly`] reads it.
@@ -947,10 +964,14 @@ fn strip_label(line: &str) -> &str {
 /// `(module_short_name, ModuleDebugInfo)` on success, `None` if the
 /// file is malformed or missing required fields.
 fn parse_module_debug_json(path: &Path) -> Option<(String, ModuleDebugInfo)> {
-    parse_module_debug_json_with_address(path).map(|(_, name, info)| (name, info))
+    parse_module_debug_json_with_address(path).map(|(_, name, info, _)| (name, info))
 }
 
-fn parse_module_debug_json_with_address(path: &Path) -> Option<(String, String, ModuleDebugInfo)> {
+/// Also returns how many instruction positions name a file whose text
+/// was not found (see [`SourceModule::unplaced_positions`]).
+fn parse_module_debug_json_with_address(
+    path: &Path,
+) -> Option<(String, String, ModuleDebugInfo, usize)> {
     let bytes = fs::read(path).ok()?;
     let raw: RawDebugInfo = serde_json::from_slice(&bytes).ok()?;
 
@@ -982,27 +1003,57 @@ fn parse_module_debug_json_with_address(path: &Path) -> Option<(String, String, 
     })?;
 
     let source_path = resolve_source_path(path, &from_file_path, &module_short_name);
-    let (_, info) = build_module(raw, &source_text, source_path)?;
-    Some((module_address, module_short_name, info))
+    // Code inlined from another file (a macro's body, `vector::do!` and
+    // the like) is positioned in that file, named by its SHA-256.  The
+    // build keeps a copy of every source it compiled under
+    // `build/<pkg>/sources/`; find the one with that hash.
+    let copies = path
+        .parent()
+        .and_then(Path::parent)
+        .map(|pkg| pkg.join("sources"));
+    let mut by_hash: Option<HashMap<String, PathBuf>> = None;
+    let mut resolve = |hash: &str| -> Option<(PathBuf, String)> {
+        let index = by_hash.get_or_insert_with(|| {
+            let mut index = HashMap::new();
+            if let Some(copies) = &copies {
+                for entry in WalkDir::new(copies).into_iter().filter_map(|e| e.ok()) {
+                    let file = entry.path();
+                    if file.extension().and_then(|e| e.to_str()) == Some("move")
+                        && let Ok(bytes) = fs::read(file)
+                    {
+                        index.insert(sha256(&bytes), file.to_path_buf());
+                    }
+                }
+            }
+            index
+        });
+        let file = index.get(&hash.to_ascii_lowercase())?;
+        Some((file.clone(), fs::read_to_string(file).ok()?))
+    };
+    let mut unplaced = 0;
+    let (_, info) = build_module(raw, &source_text, source_path, &mut resolve, &mut unplaced)?;
+    Some((module_address, module_short_name, info, unplaced))
+}
+
+/// Lower-case hex SHA-256 of `bytes`, as debug info writes `file_hash`.
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Whether the text `info` places its lines on has the SHA-256 the debug
 /// info at `debug_json` records for it.  `false` when either is missing.
 fn source_is_the_built_text(debug_json: &Path, info: &ModuleDebugInfo) -> bool {
-    use sha2::{Digest, Sha256};
     let recorded = fs::read(debug_json)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RawDebugInfo>(&bytes).ok())
         .and_then(|raw| raw.definition_location.and_then(|loc| loc.file_hash));
     let text = info.source_path.as_deref().and_then(|p| fs::read(p).ok());
     match (recorded, text) {
-        (Some(recorded), Some(text)) => {
-            let actual: String = Sha256::digest(&text)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            actual.eq_ignore_ascii_case(&recorded)
-        }
+        (Some(recorded), Some(text)) => sha256(&text).eq_ignore_ascii_case(&recorded),
         _ => false,
     }
 }
@@ -1010,12 +1061,24 @@ fn source_is_the_built_text(debug_json: &Path, info: &ModuleDebugInfo) -> bool {
 /// Build a module's debug info from its parsed JSON and the text its byte
 /// ranges index into.  Returns `(module_short_name, ModuleDebugInfo)`, or
 /// `None` when the JSON names no module or a function index is malformed.
+/// A position whose `file_hash` is neither the module's own nor one
+/// `resolve` finds a text for is left out and counted in `unplaced`:
+/// placing it in the module's own text would name an unrelated line.
 fn build_module(
     raw: RawDebugInfo,
     source_text: &str,
     source_path: Option<PathBuf>,
+    resolve: &mut dyn FnMut(&str) -> Option<(PathBuf, String)>,
+    unplaced: &mut usize,
 ) -> Option<(String, ModuleDebugInfo)> {
     let module_short_name = raw.module_name.get(1).cloned()?;
+    let own_hash = raw
+        .definition_location
+        .as_ref()
+        .and_then(|loc| loc.file_hash.clone())
+        .map(|h| h.to_ascii_lowercase());
+    // Other files' texts by hash, with their line starts; `None` when not found.
+    let mut others: HashMap<String, Option<(PathBuf, String, Vec<u32>)>> = HashMap::new();
 
     // Precompute a byte-offset -> 1-indexed-line lookup for the source
     // text so we can resolve every `code_map` entry without re-scanning
@@ -1054,12 +1117,37 @@ fn build_module(
         // column-aware step encoding.
         let mut pc_to_line: HashMap<u64, u32> = HashMap::new();
         let mut pc_to_column: HashMap<u64, u32> = HashMap::new();
+        let mut pc_to_path: HashMap<u64, PathBuf> = HashMap::new();
         for (pc_str, loc) in fn_raw.code_map {
-            if let Ok(pc) = pc_str.parse::<u64>() {
+            let Ok(pc) = pc_str.parse::<u64>() else {
+                continue;
+            };
+            let hash = loc.file_hash.as_deref().map(str::to_ascii_lowercase);
+            let foreign = match (&hash, &own_hash) {
+                (Some(hash), Some(own)) => hash != own,
+                _ => false,
+            };
+            if !foreign {
                 let line = byte_offset_to_line(&line_starts, loc.start);
-                let column = byte_offset_to_column(&line_starts, loc.start, line);
                 pc_to_line.insert(pc, line);
-                pc_to_column.insert(pc, column);
+                pc_to_column.insert(pc, byte_offset_to_column(&line_starts, loc.start, line));
+                continue;
+            }
+            let hash = hash.expect("a foreign position has a hash");
+            let other = others.entry(hash.clone()).or_insert_with(|| {
+                resolve(&hash).map(|(path, text)| {
+                    let starts = build_line_starts(&text);
+                    (path, text, starts)
+                })
+            });
+            match other {
+                Some((path, _, starts)) => {
+                    let line = byte_offset_to_line(starts, loc.start);
+                    pc_to_line.insert(pc, line);
+                    pc_to_column.insert(pc, byte_offset_to_column(starts, loc.start, line));
+                    pc_to_path.insert(pc, path.clone());
+                }
+                None => *unplaced += 1,
             }
         }
         functions.insert(
@@ -1070,7 +1158,7 @@ fn build_module(
                 parameters,
                 pc_to_line,
                 pc_to_column,
-                pc_to_path: HashMap::new(),
+                pc_to_path,
                 definition_line,
             },
         );
@@ -1091,7 +1179,15 @@ fn build_module(
             functions,
             source_path,
             line_lengths,
-            other_sources: Vec::new(),
+            other_sources: {
+                let mut other_sources: Vec<(PathBuf, Vec<u32>)> = others
+                    .into_values()
+                    .flatten()
+                    .map(|(path, text, _)| (path, compute_line_lengths(&text)))
+                    .collect();
+                other_sources.sort();
+                other_sources
+            },
         },
     ))
 }
@@ -1302,15 +1398,8 @@ fn parse_aptos_source_module(
     package: &str,
     module: &str,
 ) -> Result<ModuleDebugInfo, String> {
-    use sha2::{Digest, Sha256};
     use std::path::Component;
 
-    let sha256 = |bytes: &[u8]| -> String {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    };
     let json = replay_dir
         .join(pkg_name)
         .join("source")
