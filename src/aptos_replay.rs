@@ -148,10 +148,11 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
         transaction: config.txn_version.to_string(),
         version: config.txn_version.to_string(),
     };
-    let reuse_modules = if config.convert_divergent_trace
-        && replay::failed_mark_identity(&dir)?.is_some()
+    let has_identity = dir.join(replay::REPLAY_IDENTITY_FILE).is_file();
+    let divergent = config.convert_divergent_trace
         && trace_file.is_file()
-    {
+        && replay::failed_mark_identity(&dir)?.is_some();
+    let reuse_modules = if divergent {
         let marked = replay::failed_mark_identity(&dir)?.expect("mark was present");
         if marked != identity {
             bail!(
@@ -171,29 +172,35 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
              ({})",
             trace_file.display()
         );
+        // Every artifact in the folder is that failed run's own: a run
+        // clears the folder before it starts the tool.
         true
-    } else if replay::kept_run_is_complete(&dir) && trace_file.is_file() {
+    } else if replay::kept_run_is_complete(&dir) && has_identity && trace_file.is_file() {
         replay::check_kept_identity(&dir, &identity)?;
         true
     } else if replay::kept_run_is_complete(&dir)
-        && dir.join(replay::REPLAY_IDENTITY_FILE).is_file()
-        && !trace_file.is_file()
+        && !has_identity
+        && (trace_file.is_file() || holds_module_dirs(&dir))
     {
-        // Modules cached beside a finished identity must not be reused for
-        // another transaction once the trace itself is gone.
-        replay::check_kept_identity(&dir, &identity)?;
-        replay::write_in_progress(&dir, &identity)?;
-        if let Err(err) = run_aptos_replay(config, &trace_file, &dir) {
-            if trace_file.is_file() {
-                replay::write_failed_mark(&dir, &identity)?;
-            }
-            return Err(err);
-        }
-        if config.replay_dir.is_some() {
-            replay::write_kept_identity(&dir, &identity)?;
-        }
-        true
+        // An older layout's folder: it does not say which network or
+        // version its trace and modules are, so it cannot be reused, and
+        // it is not ours to delete.
+        bail!(
+            "kept replay directory {} holds a trace or modules but no {}, so the network and \
+             version they belong to are unknown; remove them or choose another --replay-dir",
+            dir.display(),
+            replay::REPLAY_IDENTITY_FILE
+        );
     } else {
+        // A complete folder whose trace is gone keeps its identity: refuse
+        // another transaction before anything is replaced.
+        if replay::kept_run_is_complete(&dir) && has_identity {
+            replay::check_kept_identity(&dir, &identity)?;
+        }
+        // Start from an empty folder, so that nothing a previous run left
+        // (its trace, its modules, its identity or marks) can be taken
+        // for this run's.
+        clear_run_artifacts(&dir)?;
         replay::write_in_progress(&dir, &identity)?;
         if let Err(err) = run_aptos_replay(config, &trace_file, &dir) {
             if trace_file.is_file() {
@@ -238,8 +245,54 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
         config.max_trace_bytes,
         config.recording_id.as_deref(),
     )?;
-    replay::clear_run_marks(&dir);
+    // The failed mark stays after a divergent conversion: the trace is
+    // still a failed run's, and a plain run must replay again.
+    if !divergent {
+        replay::clear_run_marks(&dir);
+    }
     Ok(conversion)
+}
+
+/// Whether `dir` holds a module folder (`0x` and 64 hex digits).
+fn holds_module_dirs(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            is_module_dir_name(&entry.file_name().to_string_lossy()) && entry.path().is_dir()
+        })
+}
+
+fn is_module_dir_name(name: &str) -> bool {
+    name.strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Remove what a replay writes into its folder: the trace, the module
+/// folders, the identity and the marks.  Nothing else is touched.
+fn clear_run_artifacts(dir: &Path) -> Result<()> {
+    for name in [
+        "trace.json",
+        "trace.json.zst",
+        replay::REPLAY_IDENTITY_FILE,
+        replay::FAILED_TRACE_MARK,
+        replay::IN_PROGRESS_MARK,
+    ] {
+        let path = dir.join(name);
+        if path.is_file() {
+            fs::remove_file(&path)
+                .wrap_err_with(|| format!("Failed to remove {}", path.display()))?;
+        }
+    }
+    for entry in fs::read_dir(dir).wrap_err_with(|| format!("Failed to read {}", dir.display()))? {
+        let entry = entry?;
+        if is_module_dir_name(&entry.file_name().to_string_lossy()) && entry.path().is_dir() {
+            fs::remove_dir_all(entry.path())
+                .wrap_err_with(|| format!("Failed to remove {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Convert an Aptos replay directory (see the module docs for its layout;

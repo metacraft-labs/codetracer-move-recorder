@@ -1189,6 +1189,72 @@ mod replay_dir_cli {
             !names.iter().any(|n| n.contains("aptos_account::transfer")),
             "the successful fixture must not be replayed when converting the divergent trace; {names:?}"
         );
+
+        // A plain run afterwards still sees a failed run's trace: it replays
+        // again instead of converting that trace as a finished replay.
+        let third_out = sb.out("out-after-divergent");
+        let third = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &third_out, &[]);
+        assert!(
+            third.status.success(),
+            "the plain run replays again; stderr: {}",
+            String::from_utf8_lossy(&third.stderr)
+        );
+        let (names, _) = recording(&container(&third_out));
+        assert!(
+            names.iter().any(|n| n.contains("aptos_account::transfer")),
+            "the plain run must record the new replay, not the failed trace; {names:?}"
+        );
+        // CONTROL: the stand-in replayed a second time.
+        assert_eq!(
+            fs::read_to_string(sb.bin.join("replay-count"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+    }
+
+    #[test]
+    fn a_failed_run_never_marks_another_runs_trace_as_its_own() {
+        let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = Sandbox::new();
+        // Another transaction's run was interrupted after its trace was
+        // written: its trace and its in-progress mark are in the folder.
+        fs::write(sb.kept.join("trace.json"), rejected_trace()).unwrap();
+        fs::write(
+            sb.kept.join("replay.in-progress"),
+            r#"{"network":"mainnet","transaction":"7","version":"7"}"#,
+        )
+        .unwrap();
+        // This run's tool fails before it writes a trace (a network error).
+        write_script(
+            &sb.bin,
+            "aptos",
+            "if [ \"$1\" = --version ]; then echo 'aptos 0.0.0-test'; exit 0; fi\n\
+             echo 'connection refused' >&2\nexit 1\n",
+        );
+        let first = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &sb.out("out-first"), &[]);
+        assert!(!first.status.success());
+        assert!(
+            !sb.kept.join("trace.json.failed").exists(),
+            "a run that wrote no trace marks nothing as its failed trace"
+        );
+        let out = sb.out("out-divergent");
+        let second = aptos_replay(
+            &sb,
+            FIXTURE_VERSION,
+            "mainnet",
+            &out,
+            &["--convert-divergent-trace"],
+        );
+        assert!(
+            !second.status.success(),
+            "the other transaction's trace must not be converted as this one's; stderr: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert!(
+            !out.exists() || fs::read_dir(&out).unwrap().next().is_none(),
+            "no recording may be written"
+        );
     }
 
     #[test]
@@ -1260,7 +1326,7 @@ mod replay_dir_cli {
     }
 
     #[test]
-    fn a_kept_folder_without_identity_is_reused_with_a_warning() {
+    fn a_kept_folder_without_identity_is_refused_and_left_in_place() {
         let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sb = Sandbox::new();
         fake_aptos(&sb);
@@ -1278,22 +1344,25 @@ mod replay_dir_cli {
         copy_dir(&src, &dst);
 
         let out = sb.out("out-legacy");
-        let output = aptos_replay(&sb, FIXTURE_VERSION, "mainnet", &out, &[]);
-        assert!(
-            output.status.success(),
-            "a folder without replay.json must still convert; stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        // Asked for another version than the one the folder holds: the
+        // folder does not say which it holds, so it is refused, not reused.
+        let output = aptos_replay(&sb, "2", "mainnet", &out, &[]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.to_lowercase().contains("warning"),
-            "missing identity must warn; {stderr}"
+            !output.status.success(),
+            "an unidentified folder must be refused"
         );
-        let (names, _) = recording(&container(&out));
         assert!(
-            names.iter().any(|n| n.contains("aptos_account::transfer")),
-            "{names:?}"
+            stderr.contains("replay.json") && stderr.contains("unknown"),
+            "the refusal says why; {stderr}"
         );
+        assert!(
+            !out.exists() || fs::read_dir(&out).unwrap().next().is_none(),
+            "no recording may be written"
+        );
+        // CONTROL: the folder's content is not deleted.
+        assert!(sb.kept.join("trace.json").is_file());
+        assert!(dst.join("bytecode").is_dir());
     }
 
     fn copy_dir(src: &Path, dst: &Path) {

@@ -689,6 +689,9 @@ fn a_published_and_an_upgraded_package_replay_onto_their_sources() {
     // refuses unless it is told to overwrite them.
     let tx_dir = replays.join(&digest_v1);
     assert!(tx_dir.join("trace.json.zst").is_file(), "the kept trace");
+    // Its trace is unreadable, so converting it instead of replaying
+    // again would fail.
+    fs::write(tx_dir.join("trace.json.zst"), b"not a trace").unwrap();
     fs::write(tx_dir.join("replay.in-progress"), "{}").unwrap();
     let rec = record(
         &node,
@@ -732,6 +735,25 @@ fn a_published_and_an_upgraded_package_replay_onto_their_sources() {
             && rec.stderr.contains(&copies.join("a").display().to_string())
             && rec.stderr.contains(&copies.join("b").display().to_string()),
         "two fitting copies: the warning names both: {}",
+        rec.stderr
+    );
+
+    // A source edited after its build is not the text the bytecode's
+    // lines refer to: not used, and named.
+    let file = v1.join("sources/counter_demo.move");
+    fs::write(&file, format!("// edited after the build\n{SOURCE_V1}")).unwrap();
+    let rec = record(
+        &node,
+        &digest_v1,
+        &replays,
+        Some(&v1),
+        &home.join("out-edited"),
+    );
+    fs::write(&file, SOURCE_V1).unwrap();
+    assert_on_disassembly(&rec, "an edited source");
+    assert!(
+        rec.stderr.contains("is not the text it was built from"),
+        "an edited source: {}",
         rec.stderr
     );
 

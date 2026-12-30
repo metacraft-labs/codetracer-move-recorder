@@ -447,3 +447,127 @@ fun g()
     let err = parse_aptos_disassembly(masm).unwrap_err();
     assert!(err.contains("no header"), "{err}");
 }
+
+// ---- BytecodeShape: when a local build is the bytecode that ran ----
+
+mod bytecode_shape {
+    use codetracer_move_recorder::move_debug_info::BytecodeShape;
+
+    /// What `sui replay` wrote for a module published at a new address
+    /// (`.mvb`), shortened from a real local-node replay.
+    const CHAIN: &str = "\
+// Move bytecode v7
+module 664878b82d905bd151f13f7500434a624ff0d90e5e6289a38a9c28e01a362aa8.counter_demo {
+use 0000000000000000000000000000000000000000000000000000000000000002::event;
+
+struct Summed has copy, drop {
+\ttotal: u64,
+\tsteps: u64
+}
+
+add_up(Arg0: u64): u64 {
+L1:\tloc0: u64
+B0:
+\t0: LdU64(0)
+\t1: StLoc[1](loc0: u64)
+\t2: CopyLoc[0](Arg0: u64)
+\t3: Ret
+}
+
+entry public(package) run<Ty0: copy + drop>(Arg0: u64) {
+B0:
+\t0: CopyLoc[0](Arg0: u64)
+\t1: Call add_up(u64): u64
+\t2: Pop
+\t3: Ret
+}
+
+native public emit<Ty0: copy + drop>(Arg0: Ty0);
+
+Constants [
+\t0 => u64: 7
+]
+}
+";
+
+    fn shape(text: &str) -> BytecodeShape {
+        BytecodeShape::of_disassembly(text).expect("a module")
+    }
+
+    #[test]
+    fn the_local_build_at_0x0_equals_the_published_module() {
+        // The build names 0x0 in the module and use lines, and its locals
+        // keep their source names: neither is the code.
+        let local = CHAIN
+            .replace(
+                "module 664878b82d905bd151f13f7500434a624ff0d90e5e6289a38a9c28e01a362aa8.",
+                "module 0.",
+            )
+            .replace(
+                "use 0000000000000000000000000000000000000000000000000000000000000002::event;",
+                "use 2::event;",
+            )
+            .replace("StLoc[1](loc0: u64)", "StLoc[1](sum#1#0: u64)")
+            .replace("CopyLoc[0](Arg0: u64)", "CopyLoc[0](n#0#0: u64)");
+        assert_ne!(local, CHAIN, "precondition: the texts differ");
+        assert_eq!(shape(&local), shape(CHAIN));
+    }
+
+    #[test]
+    fn the_function_table_is_read_from_every_kind_of_header() {
+        assert_eq!(shape(CHAIN).functions, ["add_up", "run", "emit"]);
+    }
+
+    #[test]
+    fn any_difference_in_code_or_declarations_is_another_module() {
+        for (what, from, to) in [
+            ("an instruction", "\t0: LdU64(0)", "\t0: LdU64(1)"),
+            ("a constant", "\t0 => u64: 7", "\t0 => u64: 8"),
+            (
+                "a parameter type",
+                "add_up(Arg0: u64): u64 {",
+                "add_up(Arg0: bool): u64 {",
+            ),
+            (
+                "a return type",
+                "add_up(Arg0: u64): u64 {",
+                "add_up(Arg0: u64): u128 {",
+            ),
+            ("a local's type", "L1:\tloc0: u64", "L1:\tloc0: u128"),
+            ("a struct field", "\ttotal: u64,", "\ttotal: u128,"),
+            ("a function's name", "add_up(Arg0", "add_down(Arg0"),
+            ("a visibility", "entry public(package) run", "public run"),
+            (
+                "an ability",
+                "struct Summed has copy, drop {",
+                "struct Summed has drop {",
+            ),
+        ] {
+            assert!(CHAIN.contains(from), "precondition for {what}");
+            let other = CHAIN.replacen(from, to, 1);
+            assert_ne!(
+                shape(&other),
+                shape(CHAIN),
+                "{what} differs, so must the shape"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gap_in_instruction_positions_is_not_a_module() {
+        let gap = CHAIN.replacen(
+            "\t2: CopyLoc[0](Arg0: u64)",
+            "\t5: CopyLoc[0](Arg0: u64)",
+            1,
+        );
+        assert!(BytecodeShape::of_disassembly(&gap).is_none());
+        // CONTROL: the text without the gap parses.
+        assert!(BytecodeShape::of_disassembly(CHAIN).is_some());
+    }
+
+    #[test]
+    fn text_without_a_module_is_refused() {
+        assert!(BytecodeShape::of_disassembly("").is_none());
+        assert!(BytecodeShape::of_disassembly("add_up(Arg0: u64): u64 {\n\t0: Ret\n}\n").is_none());
+    }
+}

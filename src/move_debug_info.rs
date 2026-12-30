@@ -494,6 +494,10 @@ pub struct SourceModule {
     pub bytecode: Option<PathBuf>,
     /// The debug-info file the module was read from.
     pub debug_info: PathBuf,
+    /// Whether the source text read for the module still has the SHA-256
+    /// the build recorded (`definition_location.file_hash`).  A file edited
+    /// after the build would put every step on a wrong line.
+    pub source_is_the_built_text: bool,
 }
 
 impl SourceModule {
@@ -514,72 +518,69 @@ impl SourceModule {
     }
 }
 
-/// What two compilations of a module must share to be the same code: the
-/// function table (in definition order, by name), each function's
-/// instruction at every position, and the constant pool.  Read from a
-/// Move disassembly.  Local and parameter names are set aside, because the
-/// chain's bytecode keeps none (`sui replay` prints `Arg0`, `loc0`), and so
-/// is the module's own address, which a first publish changes from `0x0`.
+/// What two compilations of a module must share to be the same code, read
+/// from a Move disassembly: every line of it (struct and enum declarations,
+/// function signatures, local declarations, each instruction at its
+/// position, jump tables, the constant pool) except the `module` line, the
+/// `use` and `friend` lines and comments.  Those carry addresses, which a
+/// first publish changes from `0x0` to the published id, and nothing that
+/// runs.  A local or parameter name in an instruction operand is set
+/// aside too (`CopyLoc[1](i#1#0: u64)` against `CopyLoc[1](loc0: u64)`),
+/// because the chain's bytecode keeps no names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BytecodeShape {
-    /// `(function name, instructions by position)` in definition order.
-    pub functions: Vec<(String, Vec<String>)>,
-    /// The constant pool's lines, in order.
-    pub constants: Vec<String>,
+    /// The function table: names in definition order.
+    pub functions: Vec<String>,
+    /// The compared lines, in order.
+    pub lines: Vec<String>,
 }
 
 impl BytecodeShape {
     /// Parse what `sui move disassemble` prints and what `sui replay`
     /// writes as `bytecode/<module>.mvb`.  `None` when the text holds no
-    /// module.
+    /// module, or a function's instruction positions are not 0, 1, 2, ...
     pub fn of_disassembly(text: &str) -> Option<Self> {
-        let mut functions: Vec<(String, Vec<String>)> = Vec::new();
-        let mut constants = Vec::new();
+        let mut functions = Vec::new();
+        let mut lines = Vec::new();
         let mut saw_module = false;
-        let mut in_constants = false;
+        let mut next_pc: Option<usize> = None;
         for raw in text.lines() {
             let line = raw.trim_end();
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
             if line.starts_with("module ") {
                 saw_module = true;
                 continue;
             }
-            if line.starts_with("Constants [") {
-                in_constants = true;
-                continue;
-            }
-            if in_constants {
-                if line.trim_start().starts_with(']') {
-                    in_constants = false;
-                } else if !line.trim().is_empty() {
-                    constants.push(line.trim().to_string());
-                }
+            if trimmed.starts_with("use ") || trimmed.starts_with("friend ") {
                 continue;
             }
             if !line.starts_with(char::is_whitespace) {
                 if let Some(name) = disassembly_function_name(line) {
-                    functions.push((name, Vec::new()));
+                    functions.push(name);
+                    next_pc = Some(0);
+                } else if line.starts_with('}') {
+                    next_pc = None;
                 }
+                lines.push(line.to_string());
                 continue;
             }
-            let body = line.trim_start();
-            let Some((pc, instruction)) = body.split_once(": ") else {
+            // An instruction: `<pc>: <instruction>`, positions 0, 1, 2, ...
+            if let (Some(expected), Some((pc, instruction))) = (next_pc, trimmed.split_once(": "))
+                && let Ok(pc) = pc.parse::<usize>()
+            {
+                if pc != expected {
+                    return None;
+                }
+                next_pc = Some(pc + 1);
+                lines.push(format!("{pc}: {}", without_local_name(instruction)));
                 continue;
-            };
-            let Ok(pc) = pc.parse::<usize>() else {
-                continue;
-            };
-            let Some((_, code)) = functions.last_mut() else {
-                continue;
-            };
-            if pc != code.len() {
-                return None;
             }
-            code.push(without_local_name(instruction));
+            lines.push(trimmed.to_string());
         }
-        saw_module.then_some(Self {
-            functions,
-            constants,
-        })
+        saw_module.then_some(Self { functions, lines })
     }
 }
 
@@ -688,12 +689,14 @@ fn collect_source_modules(dir: &Path, modules: &mut Vec<SourceModule>) {
                         .parent()
                         .map(|pkg| pkg.join("bytecode_modules").join(format!("{name}.mv")))
                         .filter(|path| path.is_file());
+                    let source_is_the_built_text = source_is_the_built_text(&path, &info);
                     modules.push(SourceModule {
                         address,
                         name,
                         info,
                         bytecode,
                         debug_info: path.clone(),
+                        source_is_the_built_text,
                     });
                 }
             }
@@ -981,6 +984,27 @@ fn parse_module_debug_json_with_address(path: &Path) -> Option<(String, String, 
     let source_path = resolve_source_path(path, &from_file_path, &module_short_name);
     let (_, info) = build_module(raw, &source_text, source_path)?;
     Some((module_address, module_short_name, info))
+}
+
+/// Whether the text `info` places its lines on has the SHA-256 the debug
+/// info at `debug_json` records for it.  `false` when either is missing.
+fn source_is_the_built_text(debug_json: &Path, info: &ModuleDebugInfo) -> bool {
+    use sha2::{Digest, Sha256};
+    let recorded = fs::read(debug_json)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RawDebugInfo>(&bytes).ok())
+        .and_then(|raw| raw.definition_location.and_then(|loc| loc.file_hash));
+    let text = info.source_path.as_deref().and_then(|p| fs::read(p).ok());
+    match (recorded, text) {
+        (Some(recorded), Some(text)) => {
+            let actual: String = Sha256::digest(&text)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            actual.eq_ignore_ascii_case(&recorded)
+        }
+        _ => false,
+    }
 }
 
 /// Build a module's debug info from its parsed JSON and the text its byte

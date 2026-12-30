@@ -645,6 +645,15 @@ fn bind_source_dir(
                 );
                 continue;
             };
+            if !source.source_is_the_built_text {
+                eprintln!(
+                    "[codetracer-move-recorder] warning: 0x{package}::{name}: {} is not the text \
+                     it was built from (its SHA-256 differs from the build's); rebuild the \
+                     package to use it; not used",
+                    source.describe()
+                );
+                continue;
+            }
             let shape = local_shapes
                 .entry(mv.clone())
                 .or_insert_with(|| disassemble_local_module(mv))
