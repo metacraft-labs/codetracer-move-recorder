@@ -1378,8 +1378,10 @@ impl DebugInfo {
             .chain(self.by_package.values())
             .flat_map(|m| m.texts.iter().map(|(p, t)| (p.as_path(), t.as_str())))
             .collect();
-        texts.sort_by(|a, b| a.0.cmp(b.0));
-        texts.dedup_by(|a, b| a.0 == b.0);
+        // Equal texts under one path are given once; different ones both,
+        // so that the recording can refuse the path.
+        texts.sort();
+        texts.dedup();
         texts.into_iter()
     }
 }
@@ -1645,6 +1647,28 @@ struct Location {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_different_texts_under_one_path_are_both_given() {
+        use super::{DebugInfo, ModuleDebugInfo};
+        use std::path::{Path, PathBuf};
+        let module = |text: &str| ModuleDebugInfo {
+            texts: vec![(PathBuf::from("/p/m.move"), text.to_string())],
+            ..ModuleDebugInfo::default()
+        };
+        let mut info = DebugInfo::default();
+        info.modules.insert("a".into(), module("one\n"));
+        info.modules.insert("b".into(), module("two\n"));
+        info.modules.insert("c".into(), module("one\n"));
+        let texts: Vec<(&Path, &str)> = info.iter_source_texts().collect();
+        assert_eq!(
+            texts,
+            [
+                (Path::new("/p/m.move"), "one\n"),
+                (Path::new("/p/m.move"), "two\n")
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]

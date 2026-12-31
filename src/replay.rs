@@ -415,11 +415,14 @@ pub(crate) fn convert_replay_trace(
     // disassembly of the first frame's module, when it was loaded.
     // A block of non-Move commands only has no first module; its primary path is then
     // the RELATIVE `transaction.mvb`, which names no file and no host directory.
-    let source_path = first_frame_source(&trace_data, &debug_info)
-        .unwrap_or_else(|| PathBuf::from(fallback_source));
+    let first_source = first_frame_source(&trace_data, &debug_info);
+    let mut options = options;
+    options.primary_names_no_file = first_source.is_none();
+    let source_path = first_source.unwrap_or_else(|| PathBuf::from(fallback_source));
 
     fs::create_dir_all(out_dir)
         .wrap_err_with(|| format!("Failed to create output directory: {}", out_dir.display()))?;
+    converter::check_recording_files_replaceable(out_dir)?;
     let modules_loaded = debug_info.module_count();
     // Convert into a sibling scratch directory and move the result into
     // `out_dir` only when conversion succeeded, so a failure part-way leaves

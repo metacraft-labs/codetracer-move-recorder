@@ -66,6 +66,11 @@ pub struct ConverterOptions {
     /// trace: an Aptos transaction opens with
     /// `0x1::transaction_validation`, a Sui one never does.
     pub chain: Option<MoveChain>,
+
+    /// The primary source path only names the recording (a replay of
+    /// non-Move commands, `transaction.mvb`): it is not read from disk, so
+    /// a file of that name in the working directory is never carried.
+    pub primary_names_no_file: bool,
 }
 
 /// The chain a Move trace was recorded on.  Both write the same
@@ -208,6 +213,7 @@ fn write_bundle(
     recording_id: Option<&str>,
     convert: impl FnOnce(&mut dyn TraceWriter) -> Result<Vec<CarriedText>>,
 ) -> Result<()> {
+    check_recording_files_replaceable(out_dir)?;
     // -- 1. Create trace writer ------------------------------------------------
     let program_name = if source_path
         .extension()
@@ -484,7 +490,11 @@ fn convert_events(
     }
     // Read once: the same text gives the line table and the copy the
     // recording carries.
-    let primary_text = std::fs::read_to_string(source_path).ok();
+    let primary_text = if options.primary_names_no_file {
+        None
+    } else {
+        std::fs::read_to_string(source_path).ok()
+    };
     let primary_lengths = primary_text
         .as_deref()
         .map(crate::move_debug_info::compute_line_lengths)
@@ -499,11 +509,7 @@ fn convert_events(
             text: text.to_string(),
         })
         .collect();
-    // A relative primary path names a file of the replay folder, which the
-    // debug info carries when it was loaded; it is never read from the
-    // working directory.
     if let Some(text) = primary_text
-        && source_path.is_absolute()
         && !carried.iter().any(|c| c.path == source_path)
     {
         carried.push(CarriedText {
@@ -1142,7 +1148,8 @@ pub struct CarriedText {
 /// dropped (`/a/b` is `a/b`, `C:\\a\\b` is `a/b`, `\\\\host\\share\\a` is
 /// `host/share/a`); `.` and empty parts are dropped; a `..` part takes away
 /// the part before it.  `None` for an empty path, one with a NUL, one whose
-/// `..` has no part before it, and one that names nothing.
+/// `..` has no part before it, one with a `:` past its drive, and one that
+/// names nothing.
 pub fn recording_file_name(path: &Path) -> Option<std::path::PathBuf> {
     let raw = path.to_str()?;
     if raw.is_empty() || raw.contains('\0') {
@@ -1160,6 +1167,10 @@ pub fn recording_file_name(path: &Path) -> Option<std::path::PathBuf> {
             ".." => {
                 parts.pop()?;
             }
+            // A drive anywhere but at the start (CodeTracer refuses a
+            // first part that is one), or an alternate data stream: on
+            // Windows such a part would leave files/.
+            part if part.contains(':') => return None,
             part => parts.push(part),
         }
     }
@@ -1223,6 +1234,27 @@ fn write_recording_files(out_dir: &Path, texts: &[CarriedText]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse an output folder whose `files/` was not left by a recording: one
+/// is replaced only when a `.ct` lies beside it.
+pub fn check_recording_files_replaceable(out_dir: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(out_dir.join("files")).is_err() {
+        return Ok(());
+    }
+    let holds_a_recording = std::fs::read_dir(out_dir)
+        .map_err(|e| eyre!("cannot read {}: {e}", out_dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.path().extension().is_some_and(|e| e == "ct"));
+    if holds_a_recording {
+        Ok(())
+    } else {
+        Err(eyre!(
+            "{} holds a files/ folder and no recording: a recording's files/ would replace it; \
+             choose another output folder",
+            out_dir.display()
+        ))
+    }
 }
 
 /// Remove `<out>/files` left by an earlier run: a link is removed as a link.
@@ -2342,6 +2374,14 @@ mod recording_files {
         );
         assert_eq!(recording_file_name(Path::new("/")), None);
         assert_eq!(recording_file_name(Path::new("")), None);
+        // A drive past the start, as `recordingName` refuses it, and a
+        // `:` in any later part.
+        assert_eq!(recording_file_name(Path::new("/C:/x/m.move")), None);
+        assert_eq!(recording_file_name(Path::new("x/a:b.move")), None);
+        assert_eq!(
+            recording_file_name(Path::new("C:/x/m.move")),
+            Some(PathBuf::from("x/m.move"))
+        );
     }
 
     #[test]
