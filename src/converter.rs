@@ -483,7 +483,11 @@ fn convert_events(
             text: text.to_string(),
         })
         .collect();
+    // A relative primary path names a file of the replay folder, which the
+    // debug info carries when it was loaded; it is never read from the
+    // working directory.
     if let Some(text) = primary_text
+        && source_path.is_absolute()
         && !carried.iter().any(|c| c.path == source_path)
     {
         carried.push(CarriedText {
@@ -1066,20 +1070,34 @@ pub struct CarriedText {
 }
 
 /// The name below `files/` a recorded path stands for, by CodeTracer's rule
-/// (`recording_names.nim`, `recordingName`): an absolute path with its root
-/// dropped, a relative one as it is; `.` parts dropped.  `None` for a path
-/// with a `..` part, or one that names nothing.
+/// (`src/common/recording_names.nim`, `recordingName`, with absolute paths
+/// as names and `..` parts resolved as text): `\\` and `/` both separate
+/// parts on every OS; an absolute path stands for itself with its root
+/// dropped (`/a/b` is `a/b`, `C:\\a\\b` is `a/b`, `\\\\host\\share\\a` is
+/// `host/share/a`); `.` and empty parts are dropped; a `..` part takes away
+/// the part before it.  `None` for an empty path, one with a NUL, one whose
+/// `..` has no part before it, and one that names nothing.
 pub fn recording_file_name(path: &Path) -> Option<std::path::PathBuf> {
-    use std::path::Component;
-    let mut name = std::path::PathBuf::new();
-    for part in path.components() {
+    let raw = path.to_str()?;
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let mut text = raw.replace('\\', "/");
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        text = text[2..].to_string();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text.split('/') {
         match part {
-            Component::Normal(part) => name.push(part),
-            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
-            Component::ParentDir => return None,
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
         }
     }
-    (!name.as_os_str().is_empty()).then_some(name)
+    (!parts.is_empty()).then(|| parts.iter().collect())
 }
 
 /// Write each text into `<out_dir>/files/<name>`.  Nothing is written
@@ -1087,11 +1105,50 @@ pub fn recording_file_name(path: &Path) -> Option<std::path::PathBuf> {
 /// way is followed (an existing link is refused), and every file is
 /// created new.  A refused text is named on stderr and left out.
 fn write_recording_files(out_dir: &Path, texts: &[CarriedText]) -> Result<()> {
+    let root = out_dir.join("files");
+    // A run replaces what an earlier run into the same folder carried: no
+    // old text may stand in for this recording's.  A link there is removed,
+    // never followed.
+    remove_recording_files(&root)?;
     if texts.is_empty() {
         return Ok(());
     }
-    let root = out_dir.join("files");
+    // One text per name: two different texts for one name are refused, so
+    // that no step reads the other one.
+    let mut by_name: HashMap<std::path::PathBuf, &CarriedText> = HashMap::new();
+    let mut refused: Vec<std::path::PathBuf> = Vec::new();
     for carried in texts {
+        let Some(name) = recording_file_name(&carried.path) else {
+            continue;
+        };
+        match by_name.get(&name) {
+            Some(other) if other.text != carried.text => refused.push(name),
+            Some(_) => {}
+            None => {
+                by_name.insert(name, carried);
+            }
+        }
+    }
+    for name in &refused {
+        by_name.remove(name);
+        eprintln!(
+            "[codetracer-move-recorder] warning: {} stands for two different texts; neither is \
+             carried in the recording",
+            name.display()
+        );
+    }
+    for carried in texts {
+        if recording_file_name(&carried.path).is_none() {
+            eprintln!(
+                "[codetracer-move-recorder] warning: {} is not carried in the recording: its \
+                 name leaves the recording's files/ folder",
+                carried.path.display()
+            );
+        }
+    }
+    let mut names: Vec<_> = by_name.into_iter().collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, carried) in names {
         if let Err(reason) = write_below(&root, carried) {
             eprintln!(
                 "[codetracer-move-recorder] warning: {} is not carried in the recording: {reason}",
@@ -1100,6 +1157,18 @@ fn write_recording_files(out_dir: &Path, texts: &[CarriedText]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Remove `<out>/files` left by an earlier run: a link is removed as a link.
+pub fn remove_recording_files(root: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(root) {
+        Err(_) => Ok(()),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(root)
+            .map_err(|e| eyre!("cannot replace {}: {e}", root.display())),
+        Ok(_) => {
+            std::fs::remove_file(root).map_err(|e| eyre!("cannot replace {}: {e}", root.display()))
+        }
+    }
 }
 
 fn write_below(root: &Path, carried: &CarriedText) -> std::result::Result<(), String> {
@@ -2022,8 +2091,24 @@ mod recording_files {
             recording_file_name(Path::new("0x2/bytecode/./event.mvb")),
             Some(PathBuf::from("0x2/bytecode/event.mvb"))
         );
-        assert_eq!(recording_file_name(Path::new("/a/../etc/passwd")), None);
+        // As CodeTracer's recordingName: `..` resolved as text, `\\` a
+        // separator everywhere, drive and UNC roots dropped.
+        assert_eq!(
+            recording_file_name(Path::new("/p/app/../lib/a.move")),
+            Some(PathBuf::from("p/lib/a.move"))
+        );
+        assert_eq!(recording_file_name(Path::new("../a.move")), None);
+        assert_eq!(recording_file_name(Path::new("/a/../../b")), None);
+        assert_eq!(
+            recording_file_name(Path::new("C:\\a\\b.move")),
+            Some(PathBuf::from("a/b.move"))
+        );
+        assert_eq!(
+            recording_file_name(Path::new("\\\\host\\share\\a.move")),
+            Some(PathBuf::from("host/share/a.move"))
+        );
         assert_eq!(recording_file_name(Path::new("/")), None);
+        assert_eq!(recording_file_name(Path::new("")), None);
     }
 
     #[test]
@@ -2035,7 +2120,7 @@ mod recording_files {
             &out,
             &[
                 carried("/src/pkg/sources/m.move", "module m {}\n"),
-                carried("/src/pkg/../../outside.move", "planted\n"),
+                carried("../../outside.move", "planted\n"),
             ],
         )
         .unwrap();
@@ -2056,16 +2141,87 @@ mod recording_files {
         assert_eq!(written, [PathBuf::from("files/src/pkg/sources/m.move")]);
     }
 
+    #[test]
+    fn a_second_run_replaces_what_the_first_carried() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("rec");
+        std::fs::create_dir(&out).unwrap();
+        write_recording_files(
+            &out,
+            &[
+                carried("/p/a.move", "old\n"),
+                carried("/p/gone.move", "x\n"),
+            ],
+        )
+        .unwrap();
+        write_recording_files(&out, &[carried("/p/a.move", "edited\n")]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.join("files/p/a.move")).unwrap(),
+            "edited\n"
+        );
+        assert!(!out.join("files/p/gone.move").exists());
+    }
+
+    #[test]
+    fn two_texts_for_one_name_are_both_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("rec");
+        std::fs::create_dir(&out).unwrap();
+        write_recording_files(
+            &out,
+            &[
+                carried("/p/a.move", "one\n"),
+                carried("/p/./a.move", "two\n"),
+                carried("/p/b.move", "same\n"),
+                carried("/p//b.move", "same\n"),
+            ],
+        )
+        .unwrap();
+        assert!(!out.join("files/p/a.move").exists());
+        // CONTROL: equal texts under one name are carried once.
+        assert_eq!(
+            std::fs::read_to_string(out.join("files/p/b.move")).unwrap(),
+            "same\n"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_planted_link_is_not_followed() {
+    fn a_files_folder_that_is_a_link_is_removed_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("rec");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep"), "keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, out.join("files")).unwrap();
+        write_recording_files(&out, &[carried("/p/a.move", "a\n")]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join("keep")).unwrap(),
+            "keep"
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+        assert!(
+            std::fs::symlink_metadata(out.join("files"))
+                .unwrap()
+                .is_dir()
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("files/p/a.move")).unwrap(),
+            "a\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_planted_in_an_old_files_folder_are_removed_not_followed() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("rec");
         let elsewhere = dir.path().join("elsewhere");
         std::fs::create_dir_all(out.join("files")).unwrap();
         std::fs::create_dir(&elsewhere).unwrap();
-        // A link where a folder of the name would go, and a link where the
-        // file itself would go.
+        // A link where a folder of a name would go, and a link where a file
+        // itself would go.
         std::os::unix::fs::symlink(&elsewhere, out.join("files/src")).unwrap();
         std::os::unix::fs::symlink(elsewhere.join("target"), out.join("files/top.move")).unwrap();
         write_recording_files(
@@ -2073,7 +2229,6 @@ mod recording_files {
             &[
                 carried("/src/m.move", "through a folder link\n"),
                 carried("/top.move", "through a file link\n"),
-                carried("/ok/n.move", "fine\n"),
             ],
         )
         .unwrap();
@@ -2082,10 +2237,19 @@ mod recording_files {
             0,
             "nothing written through a link"
         );
-        // CONTROL: the text with a clean name is written.
+        assert!(
+            std::fs::symlink_metadata(out.join("files/src"))
+                .unwrap()
+                .is_dir()
+        );
+        assert!(
+            std::fs::symlink_metadata(out.join("files/top.move"))
+                .unwrap()
+                .is_file()
+        );
         assert_eq!(
-            std::fs::read_to_string(out.join("files/ok/n.move")).unwrap(),
-            "fine\n"
+            std::fs::read_to_string(out.join("files/src/m.move")).unwrap(),
+            "through a folder link\n"
         );
     }
 }

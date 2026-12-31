@@ -436,6 +436,8 @@ pub(crate) fn convert_replay_trace(
         options,
         recording_id,
     )?;
+    // The new recording's files/ replaces one an earlier run left.
+    converter::remove_recording_files(&out_dir.join("files"))?;
     for entry in fs::read_dir(staging.path())? {
         let entry = entry?;
         fs::rename(entry.path(), out_dir.join(entry.file_name()))?;

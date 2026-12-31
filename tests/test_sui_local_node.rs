@@ -520,7 +520,12 @@ fn folded(lines: impl Iterator<Item = i64>) -> Vec<i64> {
 /// The text of each step of `functions`, read where the recording names it
 /// (a relative path is relative to the replay folder `base`), before the
 /// originals are put out of reach: `(path, line, text)`.
-fn step_lines(rec: &Recording, base: &Path, functions: &[&str]) -> Vec<(String, i64, String)> {
+#[allow(clippy::type_complexity)]
+fn step_lines(
+    rec: &Recording,
+    base: &Path,
+    functions: &[&str],
+) -> Vec<(String, i64, String, String)> {
     let mut lines = Vec::new();
     for f in functions {
         let steps: Vec<&Step> = rec.steps.iter().filter(|s| s.function == *f).collect();
@@ -532,15 +537,15 @@ fn step_lines(rec: &Recording, base: &Path, functions: &[&str]) -> Vec<(String, 
                 .nth(step.line as usize - 1)
                 .unwrap()
                 .to_string();
-            lines.push((step.path.clone(), step.line, line));
+            lines.push((step.path.clone(), step.line, line, text));
         }
     }
     lines
 }
 
 /// The moved recording carries every one of those lines in its `files/`.
-fn assert_carried(moved: &Path, lines: &[(String, i64, String)], what: &str) {
-    for (path, line, want) in lines {
+fn assert_carried(moved: &Path, lines: &[(String, i64, String, String)], what: &str) {
+    for (path, line, want, whole) in lines {
         let name = codetracer_move_recorder::converter::recording_file_name(Path::new(path))
             .unwrap_or_else(|| panic!("{what}: {path} names no file"));
         let copy = moved.join("files").join(name);
@@ -551,6 +556,7 @@ fn assert_carried(moved: &Path, lines: &[(String, i64, String)], what: &str) {
             Some(want.as_str()),
             "{what}: line {line} of {path} from files/"
         );
+        assert_eq!(&text, whole, "{what}: the copy of {path} is the whole text");
     }
 }
 
@@ -782,6 +788,23 @@ fn a_published_and_an_upgraded_package_replay_onto_their_sources() {
     let moved = home.join("moved/out-v1-dis");
     fs::rename(home.join("out-v1-dis"), &moved).unwrap();
     assert_carried(&moved, &lines, "v1 without sources, moved");
+
+    // Recorded again into one folder, first on sources and then without:
+    // the second recording's files/ holds no text of the first.
+    let same = home.join("out-same");
+    record(&node, &digest_v1, &replays, Some(&v1), &same);
+    let carried_source = same.join("files").join(
+        codetracer_move_recorder::converter::recording_file_name(
+            &fs::canonicalize(v1.join("sources/counter_demo.move")).unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(carried_source.is_file(), "{}", carried_source.display());
+    record(&node, &digest_v1, &replays, None, &same);
+    assert!(
+        !carried_source.exists(),
+        "the first recording's source was left in files/"
+    );
 
     // Two copies of the same package both fit: the source is not certain,
     // and neither is used.

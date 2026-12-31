@@ -995,19 +995,23 @@ fn parse_module_debug_json_with_address(
     //   <package_root>/sources/<Module>.move
     // so the function/parameter-name extraction still works regardless of
     // where (or on which OS) the package was originally built.
-    let source_text = fs::read_to_string(&from_file_path).ok().or_else(|| {
-        let package_root = path // <Module>.json
-            .parent() // debug_info/
-            .and_then(Path::parent) // <PackageName>/
-            .and_then(Path::parent) // build/
-            .and_then(Path::parent)?; // <package_root>
-        let candidate = package_root
-            .join("sources")
-            .join(format!("{module_short_name}.move"));
-        fs::read_to_string(candidate).ok()
-    })?;
-
-    let source_path = resolve_source_path(path, &from_file_path, &module_short_name);
+    // The path the text is kept under is the file it was read from.
+    let (source_path, source_text) = fs::read_to_string(&from_file_path)
+        .ok()
+        .map(|text| (from_file_path.clone(), text))
+        .or_else(|| {
+            let package_root = path // <Module>.json
+                .parent() // debug_info/
+                .and_then(Path::parent) // <PackageName>/
+                .and_then(Path::parent) // build/
+                .and_then(Path::parent)?; // <package_root>
+            let candidate = package_root
+                .join("sources")
+                .join(format!("{module_short_name}.move"));
+            let text = fs::read_to_string(&candidate).ok()?;
+            Some((candidate, text))
+        })?;
+    let source_path = Some(source_path);
     // Code inlined from another file (a macro's body, `vector::do!` and
     // the like) is positioned in that file, named by its SHA-256.  The
     // build keeps a copy of every source it compiled under
@@ -1216,31 +1220,6 @@ fn build_module(
             },
         },
     ))
-}
-
-/// Resolve the on-disk `.move` source path the debug-info JSON refers
-/// to.  Prefers the compiler-recorded absolute path when it still exists
-/// on the host; otherwise falls back to the canonical package layout
-/// (`<package_root>/sources/<Module>.move`).  Returns `None` when
-/// neither candidate is readable — the converter then skips column
-/// resolution for that module and emits steps with `column=None`.
-fn resolve_source_path(
-    debug_json: &Path,
-    from_file_path: &Path,
-    module_short_name: &str,
-) -> Option<PathBuf> {
-    if from_file_path.exists() {
-        return Some(from_file_path.to_path_buf());
-    }
-    let package_root = debug_json
-        .parent() // debug_info/
-        .and_then(Path::parent) // <PackageName>/
-        .and_then(Path::parent) // build/
-        .and_then(Path::parent)?; // <package_root>
-    let candidate = package_root
-        .join("sources")
-        .join(format!("{module_short_name}.move"));
-    candidate.exists().then_some(candidate)
 }
 
 /// Compute the per-line UTF-8 byte-length table required by the
