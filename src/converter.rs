@@ -1654,14 +1654,21 @@ impl Listings {
                 }
             }
             // A module name is an identifier; anything else in it is
-            // dropped so that the file stays inside its package's folder.
-            let mut file_name: String = module
+            // dropped so that the file stays inside its package's folder,
+            // and the name then tells the modules apart by a hash.
+            let clean: String = module
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
-            if file_name.is_empty() {
-                file_name.push('_');
-            }
+            let file_name = distinct_name(
+                if clean.is_empty() {
+                    "_".to_string()
+                } else {
+                    clean.clone()
+                },
+                &module,
+                &clean,
+            );
             listings.files.push(Listing {
                 path: Path::new("listings")
                     .join(&package)
@@ -1722,16 +1729,31 @@ fn listing_package(key: &FrameKey) -> String {
     } else {
         &key.package
     };
-    let clean: String = id
-        .trim_start_matches("0x")
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
-    if clean.is_empty() {
+    let raw = id.trim_start_matches("0x");
+    let clean: String = raw.chars().filter(char::is_ascii_alphanumeric).collect();
+    let name = if clean.is_empty() {
         "0".to_string()
     } else {
         format!("0x{clean}")
+    };
+    distinct_name(name, raw, &clean)
+}
+
+/// `name`, made from `raw` by dropping characters a file name may not
+/// carry (leaving `clean`), with a short hash of `raw` added when anything
+/// was dropped: two names that differ only in dropped characters get two
+/// files.
+fn distinct_name(name: String, raw: &str, clean: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if raw == clean {
+        return name;
     }
+    let hash: String = Sha256::digest(raw.as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{name}_{hash}")
 }
 
 fn parameterised_struct_key(name: &str, type_args: &[serde_json::Value]) -> String {

@@ -383,3 +383,43 @@ fn a_line_break_in_a_traced_instruction_stays_on_its_line() {
     assert_eq!(text.lines().nth(4), Some("    0: A B"), "{text}");
     assert_eq!(text.lines().nth(5), Some("    1: Ret"), "{text}");
 }
+
+#[test]
+fn two_module_names_that_differ_only_in_dropped_characters_get_two_listings() {
+    let lines = vec![
+        open(1, "0x0", "m-x", "f", false),
+        instr(0, "Call g"),
+        open(2, "0x0", "m.x", "g", false),
+        instr(0, "Ret"),
+        close(2),
+        instr(1, "Ret"),
+        close(1),
+    ];
+    let out = bundle(&ndjson(&lines));
+    let dir = out.path().join("files/listings/0x0");
+    let mut texts: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    texts.sort();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("fun f") && !t.contains("fun g")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("fun g") && !t.contains("fun f")),
+        "{texts:?}"
+    );
+    // CONTROL: a clean name keeps its plain file name.
+    let clean = bundle(&ndjson(&[
+        open(1, "0x0", "mx", "f", false),
+        instr(0, "Ret"),
+        close(1),
+    ]));
+    assert!(clean.path().join("files/listings/0x0/mx.listing").is_file());
+}

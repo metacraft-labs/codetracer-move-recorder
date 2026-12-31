@@ -62,7 +62,9 @@ A function the recording has no source positions for steps through the
 instructions its trace shows, one step per instruction, on
 `files/listings/<package>/<module>.listing`; the run says on stderr how many
 modules that applies to. A native function, which runs no instructions, has
-no steps.
+no steps. A function that runs no instruction of its own steps on its `fun`
+header, and every value it records stands on that one step, also those
+recorded after a call it makes.
 
 `--source-dir <dir>` places steps on your own Move sources. A module's
 source is used only when its compiled module (`build/<pkg>/bytecode_modules/
