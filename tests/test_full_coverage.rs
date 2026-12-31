@@ -502,6 +502,55 @@ fn unique_int_pairs(doc: &serde_json::Value) -> Vec<(String, i64)> {
     out
 }
 
+/// A call argument's value as text: an Int by its number, a Raw, String or
+/// Bool by its text, a Reference as `&` or `&mut` and its target, a Sequence as
+/// its elements in brackets, a Struct as its fields in braces.  Any other kind fails the test by its name, so that no
+/// argument goes unchecked.
+fn arg_text(value: &serde_json::Value) -> String {
+    let kind = value["kind"].as_str().unwrap_or("<no kind>");
+    let text = match kind {
+        "Int" => value["i"].as_i64().map(|i| i.to_string()),
+        "Raw" => value["r"].as_str().map(str::to_string),
+        "String" | "Bool" => value["text"].as_str().map(str::to_string),
+        "Reference" => {
+            let mutable = if value["mutable"].as_bool().unwrap_or(false) {
+                "mut "
+            } else {
+                ""
+            };
+            Some(format!("&{mutable}{}", arg_text(&value["dereferenced"])))
+        }
+        "Sequence" => value["elements"].as_array().map(|elements| {
+            let elements: Vec<String> = elements.iter().map(arg_text).collect();
+            format!("[{}]", elements.join(", "))
+        }),
+        "Struct" => value["field_values"].as_array().map(|fields| {
+            let fields: Vec<String> = fields.iter().map(arg_text).collect();
+            format!("{{{}}}", fields.join(", "))
+        }),
+        _ => panic!("call_arg_texts: argument kind {kind} is not known: {value}"),
+    };
+    text.unwrap_or_else(|| panic!("call_arg_texts: a {kind} argument without its value: {value}"))
+}
+
+/// `(argument name, value as text)` of every call of `function`, in call
+/// order, by [`arg_text`].
+fn call_arg_texts(doc: &serde_json::Value, function: &str) -> Vec<(String, String)> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_entry" && e["function"] == function)
+        .flat_map(|e| e["args"].as_array().expect("call_entry.args").iter())
+        .map(|arg| {
+            (
+                arg["varname"].as_str().expect("arg.varname").to_string(),
+                arg_text(&arg["value"]),
+            )
+        })
+        .collect()
+}
+
 /// Returns the unique set of (varname, printed_repr) pairs for `Raw`-,
 /// `String`-, or `Bool`-kind values in the merged step event.
 ///
@@ -518,31 +567,6 @@ fn unique_int_pairs(doc: &serde_json::Value) -> Vec<(String, i64)> {
 /// coalesces the variants — picking `text` from String/Bool and `r`
 /// from Raw. Per-test assertions now exercise the typed shape directly
 /// where possible (e.g. asserting `kind=="Bool"` and `b==true`).
-/// `(argument name, value as text)` of every call of `function`, in call
-/// order: an Int by its number, a Raw, String or Bool by its text.
-fn call_arg_texts(doc: &serde_json::Value, function: &str) -> Vec<(String, String)> {
-    doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "call_entry" && e["function"] == function)
-        .flat_map(|e| e["args"].as_array().expect("call_entry.args").iter())
-        .filter_map(|arg| {
-            let value = &arg["value"];
-            let text = match value["kind"].as_str() {
-                Some("Int") => value["i"].as_i64().map(|i| i.to_string()),
-                Some("Raw") => value["r"].as_str().map(str::to_string),
-                Some("String") | Some("Bool") => value["text"].as_str().map(str::to_string),
-                _ => None,
-            }?;
-            Some((
-                arg["varname"].as_str().expect("arg.varname").to_string(),
-                text,
-            ))
-        })
-        .collect()
-}
-
 fn unique_raw_pairs(doc: &serde_json::Value) -> Vec<(String, String)> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -5431,7 +5455,12 @@ fn test_dynamic_field_test_via_ct_print_full() {
     // record, not among its caller's variables.
     assert_eq!(
         call_arg_texts(&doc, "add"),
-        vec![("arg2".to_string(), "42".to_string())]
+        vec![
+            ("arg0".to_string(), "&mut {{0xC0FFEE}}".to_string()),
+            // The key, b"key1".
+            ("arg1".to_string(), "[107, 101, 121, 49]".to_string()),
+            ("arg2".to_string(), "42".to_string()),
+        ]
     );
 }
 
@@ -5656,6 +5685,7 @@ fn test_table_test_via_ct_print_full() {
     assert_eq!(
         call_arg_texts(&doc, "add"),
         vec![
+            ("arg0".to_string(), "&mut {0xCAFE}".to_string()),
             ("arg1".to_string(), "0xAB".to_string()),
             ("arg2".to_string(), "100".to_string()),
         ]
