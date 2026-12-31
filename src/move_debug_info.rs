@@ -200,6 +200,18 @@ impl DebugInfo {
         Self::default()
     }
 
+    /// A store of the given modules, by module name.
+    #[cfg(test)]
+    pub(crate) fn of_modules(modules: Vec<(&str, ModuleDebugInfo)>) -> Self {
+        Self {
+            modules: modules
+                .into_iter()
+                .map(|(n, m)| (n.to_string(), m))
+                .collect(),
+            by_package: HashMap::new(),
+        }
+    }
+
     /// Attempt to load debug info for the package containing the given
     /// `.move` source file.  Walks up the directory tree until a
     /// `build/<PackageName>/debug_info/` directory is found and parses

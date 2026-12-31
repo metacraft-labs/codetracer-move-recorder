@@ -5429,10 +5429,9 @@ fn test_dynamic_field_test_via_ct_print_full() {
     );
     // The native `add` has no step: its value argument is in its call
     // record, not among its caller's variables.
-    assert!(
-        call_arg_texts(&doc, "add").contains(&("arg2".to_string(), "42".to_string())),
-        "{:?}",
-        call_arg_texts(&doc, "add")
+    assert_eq!(
+        call_arg_texts(&doc, "add"),
+        vec![("arg2".to_string(), "42".to_string())]
     );
 }
 
@@ -5654,10 +5653,12 @@ fn test_table_test_via_ct_print_full() {
     // argument `arg2` is in its call record.
     let ints = unique_int_pairs(&doc);
     assert_eq!(ints, vec![("local_2".to_string(), 100)]);
-    assert!(
-        call_arg_texts(&doc, "add").contains(&("arg2".to_string(), "100".to_string())),
-        "{:?}",
-        call_arg_texts(&doc, "add")
+    assert_eq!(
+        call_arg_texts(&doc, "add"),
+        vec![
+            ("arg1".to_string(), "0xAB".to_string()),
+            ("arg2".to_string(), "100".to_string()),
+        ]
     );
     let bools = unique_bool_pairs(&doc);
     assert_eq!(bools, vec![("local_3".to_string(), true)]);
@@ -6228,10 +6229,12 @@ fn test_generic_constraints_test_via_ct_print_full() {
     // `store_value` and `discard` run no instruction in this trace and have
     // no step: their arguments are in their call records, not among their
     // caller's variables.
-    assert!(
-        call_arg_texts(&doc, "store_value").contains(&("arg0".to_string(), "42".to_string())),
-        "{:?}",
-        call_arg_texts(&doc, "store_value")
+    assert_eq!(
+        call_arg_texts(&doc, "store_value"),
+        vec![
+            ("arg0".to_string(), "42".to_string()),
+            ("arg0".to_string(), "true".to_string()),
+        ]
     );
     assert_eq!(
         call_arg_texts(&doc, "discard"),

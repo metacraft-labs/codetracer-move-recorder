@@ -622,14 +622,20 @@ fn convert_events(
                 // be its caller's, never one of a frame further out.
                 step_on_header(writer, &mut frame_steps);
                 let key = FrameKey::of(frame);
-                let header = listings
-                    .header(&key)
-                    .map(|(p, l)| (p.to_path_buf(), l))
-                    .or_else(|| {
-                        let function = key.function(&debug_info)?;
-                        let path = key.source_path(&debug_info)?;
-                        Some((path.to_path_buf(), function.definition_line))
-                    });
+                // A native runs no instruction and has no step, whatever
+                // the debug info says of its declaration.
+                let header = if frame.is_native {
+                    None
+                } else {
+                    listings
+                        .header(&key)
+                        .map(|(p, l)| (p.to_path_buf(), l))
+                        .or_else(|| {
+                            let function = key.function(&debug_info)?;
+                            let path = key.source_path(&debug_info)?;
+                            Some((path.to_path_buf(), function.definition_line))
+                        })
+                };
                 frame_steps.push((false, header));
                 frame_stack.push(key);
                 // Reset per-frame step bookkeeping: a backward-pc
@@ -2370,6 +2376,73 @@ pub fn convert_move_value(
                 type_id: variant_type_id,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod native_steps {
+    use crate::move_debug_info::{DebugInfo, FunctionDebugInfo, ModuleDebugInfo};
+    use codetracer_trace_types::TraceLowLevelEvent;
+    use codetracer_trace_writer_nim::non_streaming_trace_writer::NonStreamingTraceWriter;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_native_the_debug_info_declares_still_has_no_step() {
+        // The debug info knows `event::emit` (a native, declared on line 3)
+        // and nothing else; emit records a value.
+        let emit = FunctionDebugInfo {
+            name: "emit".to_string(),
+            locals: vec![],
+            parameters: vec![],
+            pc_to_line: HashMap::new(),
+            pc_to_column: HashMap::new(),
+            pc_to_path: HashMap::new(),
+            definition_line: 3,
+        };
+        let event = ModuleDebugInfo {
+            functions: HashMap::from([(0, emit)]),
+            source_path: Some(PathBuf::from("/fw/event.move")),
+            ..ModuleDebugInfo::default()
+        };
+        let trace = [
+            r#"{"version":3}"#,
+            r#"{"OpenFrame":{"frame":{"frame_id":1,"binary_member_index":0,"function_name":"f","module":{"address":"0x0","name":"m"},"type_instantiation":[],"parameters":[],"return_types":[],"locals_types":[],"is_native":false},"gas_left":1000}}"#,
+            r#"{"Instruction":{"type_parameters":[],"pc":0,"gas_left":900,"instruction":"Call"}}"#,
+            r#"{"OpenFrame":{"frame":{"frame_id":2,"binary_member_index":0,"function_name":"emit","module":{"address":"0x2","name":"event"},"type_instantiation":[],"parameters":[],"return_types":[],"locals_types":[],"is_native":true},"gas_left":1000}}"#,
+            r#"{"Effect":{"Push":{"RuntimeValue":{"value":{"type":"U64","value":1}}}}}"#,
+            r#"{"CloseFrame":{"frame_id":2,"return_":[],"gas_left":1}}"#,
+            r#"{"Instruction":{"type_parameters":[],"pc":1,"gas_left":900,"instruction":"Ret"}}"#,
+            r#"{"CloseFrame":{"frame_id":1,"return_":[],"gas_left":1}}"#,
+        ]
+        .join("\n");
+        let mut writer = NonStreamingTraceWriter::new("m.move", &[]);
+        super::convert_trace_into_writer_with_debug_info(
+            trace.as_bytes(),
+            Path::new("m.move"),
+            DebugInfo::of_modules(vec![("event", event)]),
+            &mut writer,
+            super::ConverterOptions {
+                resolve_pc_lines_from_debug_info: true,
+                ..super::ConverterOptions::default()
+            },
+        )
+        .unwrap();
+        let mut paths = Vec::new();
+        let mut steps = Vec::new();
+        for e in &writer.events {
+            match e {
+                TraceLowLevelEvent::Path(p) if !paths.contains(p) => paths.push(p.clone()),
+                TraceLowLevelEvent::Step(s) => steps.push(paths[s.path_id.0].clone()),
+                _ => {}
+            }
+        }
+        assert!(
+            steps.iter().all(|p| p != Path::new("/fw/event.move")),
+            "{steps:?}"
+        );
+        // CONTROL: the caller's steps are there.
+        assert!(steps.iter().any(|p| p.ends_with("m.listing")), "{steps:?}");
     }
 }
 
