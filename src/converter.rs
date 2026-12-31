@@ -526,6 +526,10 @@ fn convert_events(
     }
 
     TraceWriter::start(writer, first_step_path, Line(first_step_line as i64));
+    // The files a step stands on: only their texts travel with the
+    // recording.
+    let mut stepped_paths: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::from([first_step_path.to_path_buf()]);
     // `start` takes no column.  It leaves the entry step pending, and a
     // column delta written now lands on that pending step — the way
     // `register_step_with_column` places every later step's column.
@@ -620,7 +624,7 @@ fn convert_events(
                 // step first, on its function's header: a call without a
                 // step of its own is placed at the last step, which must
                 // be its caller's, never one of a frame further out.
-                step_on_header(writer, &mut frame_steps);
+                step_on_header(writer, &mut frame_steps, &mut stepped_paths);
                 let key = FrameKey::of(frame);
                 // A native runs no instruction and has no step, whatever
                 // the debug info says of its declaration.
@@ -959,6 +963,9 @@ fn convert_events(
                             Line(line as i64),
                             column.map(|c| Line(c as i64)),
                         );
+                        if !stepped_paths.contains(step_path) {
+                            stepped_paths.insert(step_path.to_path_buf());
+                        }
                         prev_line = Some(line);
                         prev_step_file = Some(step_path.to_path_buf());
                         if let Some((stepped, _)) = frame_steps.last_mut() {
@@ -976,7 +983,7 @@ fn convert_events(
             TraceEvent::Effect(effect) => {
                 // A value recorded before the frame's first instruction
                 // belongs to a step of that frame: its header.
-                step_on_header(writer, &mut frame_steps);
+                step_on_header(writer, &mut frame_steps, &mut stepped_paths);
                 // Filter VM stack temporaries (`stack_top`, `popped`, `%`-prefixed
                 // compiler temps) and redundant `Effect::Read` duplicates when
                 // stepping Move source lines via debug info, while preserving full
@@ -1141,6 +1148,9 @@ fn convert_events(
         path: listing.path,
         text: listing.text,
     }));
+    // A recording is passed on: it carries the files its steps stand on,
+    // not every module the run loaded.
+    carried.retain(|c| stepped_paths.contains(&c.path));
     Ok(carried)
 }
 
@@ -1689,9 +1699,11 @@ impl Listings {
 fn step_on_header(
     writer: &mut dyn TraceWriter,
     frame_steps: &mut [(bool, Option<(std::path::PathBuf, u32)>)],
+    stepped_paths: &mut std::collections::HashSet<std::path::PathBuf>,
 ) {
     if let Some((stepped @ false, Some((path, line)))) = frame_steps.last_mut() {
         TraceWriter::register_step_with_column(writer, path, Line(*line as i64), None);
+        stepped_paths.insert(path.clone());
         *stepped = true;
     }
 }

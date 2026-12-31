@@ -21,7 +21,15 @@ const TRACE: &str = concat!(
 
 fn record(source: &Path, out: &Path) -> eyre::Result<()> {
     let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    converter::convert_trace(TRACE.as_bytes(), &SourceMapResolver::empty(), source, out)
+    // The trace's one instruction stands on line 1 of the source, so the
+    // source is a file a step stands on.
+    let source_map = SourceMapResolver::from_entries(vec![(
+        "m".to_string(),
+        0,
+        source.display().to_string(),
+        1,
+    )]);
+    converter::convert_trace(TRACE.as_bytes(), &source_map, source, out)
 }
 
 #[test]

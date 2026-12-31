@@ -544,6 +544,36 @@ fn step_lines(
 }
 
 /// The moved recording carries every one of those lines in its `files/`.
+/// The recording's files/ holds the files its steps stand on and nothing
+/// else: no module the replay loaded and no step went through.
+fn assert_only_stepped_files(rec: &Recording, out: &Path, what: &str) {
+    let stepped: std::collections::BTreeSet<PathBuf> = rec
+        .steps
+        .iter()
+        .filter_map(|s| {
+            codetracer_move_recorder::converter::recording_file_name(Path::new(&s.path))
+        })
+        .collect();
+    let root = out.join("files");
+    let carried: std::collections::BTreeSet<PathBuf> = walkdir::WalkDir::new(&root)
+        .into_iter()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().strip_prefix(&root).unwrap().to_path_buf())
+        .collect();
+    assert!(!carried.is_empty(), "{what}: files/ is empty");
+    let extra: Vec<_> = carried.difference(&stepped).collect();
+    assert!(
+        extra.is_empty(),
+        "{what}: files/ carries files no step stands on: {extra:?}"
+    );
+    let missing: Vec<_> = stepped.difference(&carried).collect();
+    assert!(
+        missing.is_empty(),
+        "{what}: files/ lacks files a step stands on: {missing:?}"
+    );
+}
+
 fn assert_carried(moved: &Path, lines: &[(String, i64, String, String)], what: &str) {
     for (path, line, want, whole) in lines {
         let name = codetracer_move_recorder::converter::recording_file_name(Path::new(path))
@@ -761,6 +791,7 @@ fn a_published_and_an_upgraded_package_replay_onto_their_sources() {
     // emit read from its files/ alone.
     let tx_dir = replays.join(&digest_v1);
     let lines = step_lines(&rec, &tx_dir, &["run", "emit"]);
+    assert_only_stepped_files(&rec, &home.join("out-v1"), "v1 on v1");
     let moved = home.join("moved/out-v1");
     fs::create_dir_all(moved.parent().unwrap()).unwrap();
     fs::rename(home.join("out-v1"), &moved).unwrap();
@@ -802,6 +833,7 @@ fn a_published_and_an_upgraded_package_replay_onto_their_sources() {
     assert_on_disassembly(&rec, "v1 without sources");
     // A disassembly step's text travels too, under its relative name.
     let lines = step_lines(&rec, &replays.join(&digest_v1), &["run"]);
+    assert_only_stepped_files(&rec, &home.join("out-v1-dis"), "v1 without sources");
     let moved = home.join("moved/out-v1-dis");
     fs::rename(home.join("out-v1-dis"), &moved).unwrap();
     assert_carried(&moved, &lines, "v1 without sources, moved");
