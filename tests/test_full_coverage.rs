@@ -182,9 +182,58 @@ fn record_and_dump_full_with_source(
 
     let doc: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON");
+    assert_no_call_enters_before_its_caller(&doc);
 
     drop(tmp_dir);
     (doc, source_path)
+}
+
+/// No call enters on a step from before its caller entered: a call that
+/// opens before its caller's first instruction is placed on the caller's
+/// own step, not on one of a frame further out.  (A call without steps of
+/// its own, a native, enters on its caller's last step, by the writer's
+/// rule; the reader then shows that step as the native's.)
+fn assert_no_call_enters_before_its_caller(doc: &serde_json::Value) {
+    let calls: std::collections::HashMap<u64, (u64, String)> = doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+        .map(|e| {
+            (
+                e["call_key"].as_u64().expect("call_entry.call_key"),
+                (
+                    e["entry_step"].as_u64().expect("call_entry.entry_step"),
+                    e["function"]
+                        .as_str()
+                        .expect("call_entry.function")
+                        .to_string(),
+                ),
+            )
+        })
+        .collect();
+    let mut checked = 0;
+    for e in doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+    {
+        let Some(parent) = e["parent_call_key"].as_u64() else {
+            continue;
+        };
+        let Some((parent_entry, parent_function)) = calls.get(&parent) else {
+            continue;
+        };
+        let entry = e["entry_step"].as_u64().expect("call_entry.entry_step");
+        assert!(
+            entry >= *parent_entry,
+            "{} enters on step {entry}, before its caller {parent_function} (step {parent_entry})",
+            e["function"]
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no call with a caller to check");
 }
 
 /// Decode the `call_entry` sequence as a vector of function names, in
