@@ -259,9 +259,10 @@ fn each_instruction_steps_on_its_disassembly_line() {
 }
 
 #[test]
-fn control_without_disassembly_the_whole_transaction_is_one_step() {
-    // The phase-1 result: the same trace with no disassembly collapses to
-    // the entry step, so the step count above is the disassembly's doing.
+fn control_without_disassembly_the_steps_are_on_the_trace_listing() {
+    // The same trace with no disassembly steps through the listing of the
+    // instructions its trace names, never through transaction.masm, so the
+    // steps above stand on the disassembly by its own doing.
     let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let out = tempfile::tempdir().unwrap();
     converter::convert_trace_with_debug_info(
@@ -274,7 +275,19 @@ fn control_without_disassembly_the_whole_transaction_is_one_step() {
     )
     .unwrap();
     let bundle = read_bundle(&container(out.path()));
-    assert_eq!(bundle.steps.len(), 1);
+    assert!(bundle.steps.len() > 1);
+    let on_masm: Vec<_> = bundle
+        .steps
+        .iter()
+        .filter(|(p, _)| p.extension().is_none_or(|e| e != "listing"))
+        .collect();
+    assert!(on_masm.is_empty(), "{on_masm:?}");
+    // The listings are carried with the recording.
+    let listed = bundle.steps[0].0.clone();
+    assert!(
+        out.path().join("files").join(&listed).is_file(),
+        "{listed:?}"
+    );
 }
 
 #[test]

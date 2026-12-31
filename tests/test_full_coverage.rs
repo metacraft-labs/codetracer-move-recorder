@@ -210,6 +210,29 @@ fn observed_call_sequence(doc: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// The `call_exit` sequence as `(function, return_value)` pairs, last
+/// entered first (descending `call_key`).  Tests that name each call's
+/// return by its position use this order, which does not depend on where
+/// the calls' exit steps fall; `assert_call_exit_order_conforms` checks
+/// the order the events are emitted in.
+fn exits_by_descending_call_key(doc: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+    let mut exits: Vec<(u64, String, serde_json::Value)> = doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_exit")
+        .map(|e| {
+            (
+                e["call_key"].as_u64().expect("call_exit.call_key"),
+                e["function"].as_str().expect("function str").to_string(),
+                e["return_value"].clone(),
+            )
+        })
+        .collect();
+    exits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    exits.into_iter().map(|(_, f, v)| (f, v)).collect()
+}
+
 /// Decode the `call_exit` sequence as `(function, return_value)` pairs
 /// in emission order.
 fn observed_exit_sequence(doc: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
@@ -648,7 +671,13 @@ fn test_loops_via_ct_print_full() {
 
     // ----- counts (recorder-internal: one merged step / call) -------------
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1), "steps; counts={counts}");
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(
+        counts["steps"].as_u64(),
+        Some(282),
+        "steps; counts={counts}"
+    );
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -664,7 +693,8 @@ fn test_loops_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 5, "events.len()");
+    // Plus one step per further listed instruction (282 steps in all).
+    assert_eq!(events.len(), 286, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -902,7 +932,9 @@ fn test_nested_calls_via_ct_print_full() {
 
     // ----- counts -----------------------------------------------------------
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1), "steps; counts={counts}");
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(93), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -918,7 +950,8 @@ fn test_nested_calls_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 15, "events.len()");
+    // Plus one step per further listed instruction (93 steps in all).
+    assert_eq!(events.len(), 107, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call-entry sequence (entry order) ------------------------------
@@ -970,27 +1003,23 @@ fn test_nested_calls_via_ct_print_full() {
             (f.clone(), i)
         })
         .collect();
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order, and it also
-    // satisfies the subtree rule the same section states: the inner
-    // `max_u64` (call_key 3) is compute_triple's (call_key 2) only child,
-    // and closes before it.
+    // Exits run by `last_step_id` ascending, then `call_key` descending
+    // (trace-events.md, §"Assembling an event stream: storage order is not
+    // event order").  Every call has steps of its own, so that is the
+    // order the frames close in, as the fixture's trace runs them.
     assert_call_exit_order_conforms(&doc);
     assert_eq!(
         exit_pairs,
         vec![
-            ("max_u64".to_string(), Some(15)),
-            ("min_u64".to_string(), Some(15)),
-            ("min_u64".to_string(), Some(8)),
             // The inner max_u64, called from inside compute_triple.
             ("max_u64".to_string(), Some(12)),
             // compute_triple's return is a Tuple (not an Int), so the
             // shorthand `Option<i64>` projector reports `None` here —
             // the full Tuple shape is asserted explicitly below.
             ("compute_triple".to_string(), None),
+            ("min_u64".to_string(), Some(8)),
+            ("min_u64".to_string(), Some(15)),
+            ("max_u64".to_string(), Some(15)),
             ("test_nested_calls".to_string(), None), // Void
             ("<toplevel>".to_string(), None),        // Void, the call tree's root
         ]
@@ -998,10 +1027,10 @@ fn test_nested_calls_via_ct_print_full() {
 
     // Strict tuple-shape assertion: kind=Tuple, three Int elements
     // [20, 96, 12].  Pinned exactly so any future regression toward
-    // truncation / re-shaping shows up here.  compute_triple holds
-    // call_key 2, so under the descending-call_key tie-break it lands at
-    // exits[4].
-    let compute_triple_rv = &exits[4].1;
+    // truncation / re-shaping shows up here.  compute_triple closes
+    // second, right after the max_u64 it calls.
+    assert_eq!(exits[1].0, "compute_triple");
+    let compute_triple_rv = &exits[1].1;
     assert_eq!(compute_triple_rv["kind"].as_str(), Some("Tuple"));
     let tuple_elems = compute_triple_rv["elements"]
         .as_array()
@@ -1140,7 +1169,9 @@ fn test_vectors_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "test_vectors", "vector_sum"]);
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(167));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1152,7 +1183,8 @@ fn test_vectors_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 7);
+    // Plus one step per further listed instruction (167 steps in all).
+    assert_eq!(events.len(), 173);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -1279,7 +1311,9 @@ fn test_structs_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(81));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1291,7 +1325,8 @@ fn test_structs_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 9);
+    // Plus one step per further listed instruction (81 steps in all).
+    assert_eq!(events.len(), 89);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -1308,14 +1343,15 @@ fn test_structs_via_ct_print_full() {
     );
 
     // ----- Return values: add_points -> Struct(Point), area=40 -----------
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     assert_call_exit_order_conforms(&doc);
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     assert_eq!(exits[1].0, "add_points");
     // The Point struct return now surfaces as a typed
     // `ValueRecord::Struct` carrying two `Int` fields [x=10, y=10].
@@ -1429,7 +1465,9 @@ fn test_references_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(98));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1441,7 +1479,8 @@ fn test_references_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 9);
+    // Plus one step per further listed instruction (98 steps in all).
+    assert_eq!(events.len(), 106);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -1634,7 +1673,9 @@ fn test_abort_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "test_abort"]);
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(9));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1650,7 +1691,8 @@ fn test_abort_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 6, "events.len()");
+    // Plus one step per further listed instruction (9 steps in all).
+    assert_eq!(events.len(), 14, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -1684,7 +1726,8 @@ fn test_abort_via_ct_print_full() {
     assert_eq!(io["text"].as_str(), Some("ABORTED: code 42"));
     assert_eq!(io["bytes_len"].as_u64(), Some(16));
     assert_eq!(io["io_index"].as_u64(), Some(0));
-    assert_eq!(io["step_id"].as_u64(), Some(0));
+    // The abort's own step: the last of the recording's nine.
+    assert_eq!(io["step_id"].as_u64(), Some(8));
 
     // ----- The abort code 42 must surface in the merged step's vars -------
     let int_set: std::collections::BTreeSet<i64> =
@@ -1781,7 +1824,9 @@ fn test_fibonacci_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "test_fibonacci", "fibonacci"]);
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(577));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1793,7 +1838,8 @@ fn test_fibonacci_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 15);
+    // Plus one step per further listed instruction (577 steps in all).
+    assert_eq!(events.len(), 591);
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence: outer test entry + five fibonacci calls --------
@@ -1840,15 +1886,16 @@ fn test_fibonacci_via_ct_print_full() {
     assert_eq!(fib_arg(6), 15);
 
     // ----- Return values: F(n) for n in [0,1,5,10,15] = [0,1,5,55,610] ---
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     // So the five fibonacci(n) returns read back-to-front: 610, 55, 5, 1, 0.
     assert_call_exit_order_conforms(&doc);
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     assert_eq!(exits[4].0, "fibonacci");
     assert_eq!(exits[4].1["kind"].as_str(), Some("Int"));
     assert_eq!(exits[4].1["i"].as_i64(), Some(0));
@@ -1896,7 +1943,9 @@ fn test_generics_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(72));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1908,7 +1957,8 @@ fn test_generics_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 17);
+    // Plus one step per further listed instruction (72 steps in all).
+    assert_eq!(events.len(), 88);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -1935,14 +1985,15 @@ fn test_generics_via_ct_print_full() {
     // Previously these surfaced as printed-form `String` values; the
     // typed shape lets the frontend object inspector walk fields
     // instead of re-parsing the rendered text.
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     // Exits in LIFO close order.  The six wrap_value/unwrap_value calls
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     assert_call_exit_order_conforms(&doc);
     // wrap_value<u64>(42, 1) -> Container { value: 42, label: 1 }
     //   field_values = [Int(42), Int(1)]
@@ -2113,7 +2164,9 @@ fn test_boolean_and_integers_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "test_boolean_and_integers"]);
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(54));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2125,7 +2178,8 @@ fn test_boolean_and_integers_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 5);
+    // Plus one step per further listed instruction (54 steps in all).
+    assert_eq!(events.len(), 58);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -2415,7 +2469,10 @@ fn test_variant_constructors_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1), "counts={counts}");
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    // One more: a frame that calls before its first instruction steps on its `fun` header.
+    assert_eq!(counts["steps"].as_u64(), Some(6), "counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2427,7 +2484,8 @@ fn test_variant_constructors_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 11, "events.len()");
+    // Plus one step per further listed instruction (5 steps in all).
+    assert_eq!(events.len(), 16, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -2445,14 +2503,15 @@ fn test_variant_constructors_via_ct_print_full() {
     );
 
     // ----- Return values: each helper returns a typed Variant -------------
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     assert_call_exit_order_conforms(&doc);
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     // `<toplevel>` closes last: it is the call tree's root, which `start`
     // opens at depth 0, so every other frame unwinds inside it
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2586,7 +2645,9 @@ fn test_wide_integer_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(8));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2598,7 +2659,8 @@ fn test_wide_integer_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 7);
+    // Plus one step per further listed instruction (8 steps in all).
+    assert_eq!(events.len(), 14);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -2725,7 +2787,10 @@ fn test_resources_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    // One more: a frame that calls before its first instruction steps on its `fun` header.
+    assert_eq!(counts["steps"].as_u64(), Some(5));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2737,7 +2802,8 @@ fn test_resources_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 11);
+    // Plus one step per further listed instruction (4 steps in all).
+    assert_eq!(events.len(), 15);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -2754,18 +2820,19 @@ fn test_resources_via_ct_print_full() {
         ],
     );
 
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     // `<toplevel>` closes last: it is the call tree's root, which `start`
     // opens at depth 0, so every other frame unwinds inside it
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(exits.len(), 5);
 
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     // mint(1, 100) -> Coin { id: 1, balance: 100 } (typed Struct)
     assert_eq!(exits[2].0, "mint");
     let mint_rv = &exits[2].1;
@@ -2862,7 +2929,9 @@ fn test_object_lifecycle_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(4));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2878,7 +2947,8 @@ fn test_object_lifecycle_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 10);
+    // Plus one step per further listed instruction (4 steps in all).
+    assert_eq!(events.len(), 13);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -2968,14 +3038,15 @@ fn test_object_lifecycle_via_ct_print_full() {
     );
 
     // ----- Return values -------------------------------------------------
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     assert_call_exit_order_conforms(&doc);
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     // `<toplevel>` closes last: it is the call tree's root, which `start`
     // opens at depth 0, so every other frame unwinds inside it
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -3033,7 +3104,10 @@ fn test_abilities_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    // One more: a frame that calls before its first instruction steps on its `fun` header.
+    assert_eq!(counts["steps"].as_u64(), Some(8));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -3045,7 +3119,8 @@ fn test_abilities_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 11);
+    // Plus one step per further listed instruction (7 steps in all).
+    assert_eq!(events.len(), 18);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -3063,14 +3138,15 @@ fn test_abilities_via_ct_print_full() {
     );
 
     // ----- mint_token(7) -> AccessToken { operation_id: 7 } ---------------
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     assert_call_exit_order_conforms(&doc);
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     // `<toplevel>` closes last: it is the call tree's root, which `start`
     // opens at depth 0, so every other frame unwinds inside it
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -3191,7 +3267,9 @@ fn test_option_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1), "counts={counts}");
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(3), "counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -3203,7 +3281,8 @@ fn test_option_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 19, "events.len()");
+    // Plus one step per further listed instruction (3 steps in all).
+    assert_eq!(events.len(), 21, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // Entry-order call sequence.  borrow_inner is called *before*
@@ -3233,7 +3312,7 @@ fn test_option_test_via_ct_print_full() {
     // `borrow` frame closes before its `borrow_inner` parent (LIFO);
     // extract closes next; the outer test_option entry is the last frame
     // open (toplevel Return) and closes last.
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     // `<toplevel>` closes last: it is the call tree's root, which `start`
     // opens at depth 0, so every other frame unwinds inside it
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -3241,12 +3320,13 @@ fn test_option_test_via_ct_print_full() {
 
     // Some(42) -> Variant { discriminator: "0x1::option::Option::Variant#1",
     //                       contents: Struct { field_values: [Int(42)] } }
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     assert_call_exit_order_conforms(&doc);
     assert_eq!(exits[6].0, "some");
     let some_rv = &exits[6].1;
@@ -3426,7 +3506,10 @@ fn test_event_emit_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    // One more: a frame that calls before its first instruction steps on its `fun` header.
+    assert_eq!(counts["steps"].as_u64(), Some(3));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -3442,7 +3525,8 @@ fn test_event_emit_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 10, "events.len()");
+    // Plus one step per further listed instruction (2 steps in all).
+    assert_eq!(events.len(), 12, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -3559,7 +3643,9 @@ fn test_hash_builtins_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(2));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -3571,7 +3657,8 @@ fn test_hash_builtins_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 17);
+    // Plus one step per further listed instruction (2 steps in all).
+    assert_eq!(events.len(), 18);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -4208,7 +4295,10 @@ fn test_phantom_types_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    // One more: a frame that calls before its first instruction steps on its `fun` header.
+    assert_eq!(counts["steps"].as_u64(), Some(8));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -4220,7 +4310,8 @@ fn test_phantom_types_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 17);
+    // Plus one step per further listed instruction (7 steps in all).
+    assert_eq!(events.len(), 24);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -4244,18 +4335,19 @@ fn test_phantom_types_test_via_ct_print_full() {
     // the test entry invoked in sequence, so they close in call order at
     // indices 0..6; the outer test_phantom_types entry is the last frame
     // open (toplevel Return) and closes last (index 6).
-    let exits = observed_exit_sequence(&doc);
+    let exits = exits_by_descending_call_key(&doc);
     // `<toplevel>` closes last: it is the call tree's root, which `start`
     // opens at depth 0, so every other frame unwinds inside it
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(exits.len(), 8);
 
-    // Exits run by `last_step_id` ascending, then `call_key` descending —
-    // the spec's tie-break, and the whole of the order here because every
-    // call in this recording reports `last_step_id` 0 (trace-events.md,
-    // §"Assembling an event stream: storage order is not event order").
-    // Descending `call_key` is the reverse of the entry order: the last
-    // helper called exits first, and `<toplevel>` (call_key 0) exits last.
+    // Exits are emitted by `last_step_id` ascending, then `call_key`
+    // descending (trace-events.md, §"Assembling an event stream: storage
+    // order is not event order"); each call now has steps of its own, so
+    // `assert_call_exit_order_conforms` checks that order.  The returns
+    // below are named by position in descending `call_key`, the reverse of
+    // the entry order: the last helper called first, `<toplevel>`
+    // (call_key 0) last.
     assert_call_exit_order_conforms(&doc);
 
     // ----- mint<USD>(100) -> TypedCoin<USD> { value: 100 } ---------------
@@ -4415,7 +4507,10 @@ fn test_signer_test_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "authorize", "address_of"]);
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    // One more: a frame that calls before its first instruction steps on its `fun` header.
+    assert_eq!(counts["steps"].as_u64(), Some(3));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -4427,7 +4522,8 @@ fn test_signer_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 7);
+    // Plus one step per further listed instruction (2 steps in all).
+    assert_eq!(events.len(), 9);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -4586,7 +4682,10 @@ fn test_tx_context_test_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "mint", "sender", "new"]);
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    // One more: a frame that calls before its first instruction steps on its `fun` header.
+    assert_eq!(counts["steps"].as_u64(), Some(3));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -4598,7 +4697,8 @@ fn test_tx_context_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 9);
+    // Plus one step per further listed instruction (2 steps in all).
+    assert_eq!(events.len(), 11);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -4769,7 +4869,9 @@ fn test_friend_visibility_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(2));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -4781,7 +4883,8 @@ fn test_friend_visibility_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 9);
+    // Plus one step per further listed instruction (2 steps in all).
+    assert_eq!(events.len(), 10);
     assert_step_indices_monotonic(&doc);
 
     // Entry order: outermost first, then each callee in call order.
@@ -4901,7 +5004,9 @@ fn test_native_fun_test_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "test_native_fun", "length"]);
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(2));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -4913,7 +5018,8 @@ fn test_native_fun_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 7);
+    // Plus one step per further listed instruction (2 steps in all).
+    assert_eq!(events.len(), 8);
     assert_step_indices_monotonic(&doc);
 
     // `<toplevel>` opens first: it is the call tree's root, which `start`
@@ -6088,7 +6194,9 @@ fn test_public_package_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    assert_eq!(counts["steps"].as_u64(), Some(2));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -6106,7 +6214,8 @@ fn test_public_package_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 11);
+    // Plus one step per further listed instruction (2 steps in all).
+    assert_eq!(events.len(), 12);
     assert_step_indices_monotonic(&doc);
 
     // Entry order: outer test entry first.
@@ -6248,7 +6357,10 @@ fn test_module_init_test_via_ct_print_full() {
     assert_eq!(functions, vec!["<toplevel>", "init", "new"]);
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(1));
+    // One step per instruction the trace shows: the fixture carries no
+    // source positions, so its frames step through the trace listing.
+    // One more: a frame that calls before its first instruction steps on its `fun` header.
+    assert_eq!(counts["steps"].as_u64(), Some(3));
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -6265,7 +6377,8 @@ fn test_module_init_test_via_ct_print_full() {
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 8);
+    // Plus one step per further listed instruction (2 steps in all).
+    assert_eq!(events.len(), 10);
     assert_step_indices_monotonic(&doc);
 
     // Entry order: outer init first, then new (called by init).

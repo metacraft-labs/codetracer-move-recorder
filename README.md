@@ -58,6 +58,12 @@ A recording carries the text of every file its steps stand on in
 path with its root dropped, a disassembly by its name in the replay folder),
 so the folder opens on another computer.
 
+A function the recording has no source positions for steps through the
+instructions its trace shows, one step per instruction, on
+`files/listings/<package>/<module>.listing`; the run says on stderr how many
+modules that applies to. A native function, which runs no instructions, has
+no steps.
+
 `--source-dir <dir>` places steps on your own Move sources. A module's
 source is used only when its compiled module (`build/<pkg>/bytecode_modules/
 <module>.mv`, disassembled with `sui move disassemble`) has the same

@@ -375,6 +375,17 @@ fn convert_events(
         MoveChain::Sui => HashMap::new(),
     };
 
+    // Instructions with no source position, laid out as listings: a frame
+    // without positions steps through the instructions the trace shows.
+    let listings = Listings::build(&events, |module, key, pc| {
+        source_map.lookup(module, pc).is_some()
+            || (options.resolve_pc_lines_from_debug_info
+                && key
+                    .function(&debug_info)
+                    .and_then(|fi| fi.pc_to_line(pc))
+                    .is_some())
+    });
+
     // -- 2. Start the trace ----------------------------------------------------
     //
     // Peek the first OpenFrame/Instruction pair in the event stream to
@@ -407,6 +418,7 @@ fn convert_events(
         &events,
         source_map,
         &debug_info,
+        &listings,
         options.resolve_pc_lines_from_debug_info,
         source_path,
     )
@@ -465,6 +477,10 @@ fn convert_events(
     // replay directory — it cannot be re-read from the working directory.
     for (path, lengths) in debug_info.iter_source_line_lengths() {
         register(writer, path, lengths);
+    }
+    for listing in &listings.files {
+        let lengths = crate::move_debug_info::compute_line_lengths(&listing.text);
+        register(writer, &listing.path, &lengths);
     }
     // Read once: the same text gives the line table and the copy the
     // recording carries.
@@ -547,13 +563,16 @@ fn convert_events(
     // after every reset beside `prev_line` — compares equal to anything, so
     // a recording with no such pcs steps exactly as it did without this.
     let mut prev_step_file: Option<std::path::PathBuf> = None;
-    let mut current_module: Option<String> = None;
 
     // Stack of currently open frames so that `Effect::Write` /
     // `Effect::Read` events can name locals, and `Instruction` events can
     // resolve lines, using the debug info of the *enclosing* frame.  Push
     // on `OpenFrame`, pop on `CloseFrame`.
     let mut frame_stack: Vec<FrameKey> = Vec::new();
+    // Per open frame: whether it has a step of its own yet, and where that
+    // step stands when the frame calls before its first instruction (its
+    // function's header).
+    let mut frame_steps: Vec<(bool, Option<(std::path::PathBuf, u32)>)> = Vec::new();
     // The module of the outer (toplevel) frame.  When a callee runs in
     // a *different* user-code module (`address == 0x0`) than this
     // outer module, the recorder qualifies the function-table entry
@@ -584,8 +603,25 @@ fn convert_events(
     for event in &events {
         match event {
             TraceEvent::OpenFrame { frame, .. } => {
-                current_module = Some(frame.module.name.clone());
-                frame_stack.push(FrameKey::of(frame));
+                // A frame that calls before its first instruction gets its
+                // step first, on its function's header: a call without a
+                // step of its own is placed at the last step, which must
+                // be its caller's, never one of a frame further out.
+                if let Some((stepped @ false, Some((path, line)))) = frame_steps.last_mut() {
+                    TraceWriter::register_step_with_column(writer, path, Line(*line as i64), None);
+                    *stepped = true;
+                }
+                let key = FrameKey::of(frame);
+                let header = listings
+                    .header(&key)
+                    .map(|(p, l)| (p.to_path_buf(), l))
+                    .or_else(|| {
+                        let function = key.function(&debug_info)?;
+                        let path = key.source_path(&debug_info)?;
+                        Some((path.to_path_buf(), function.definition_line))
+                    });
+                frame_steps.push((false, header));
+                frame_stack.push(key);
                 // Reset per-frame step bookkeeping: a backward-pc
                 // relative to the caller's last instruction is
                 // meaningless for the callee, and the callee's first
@@ -784,6 +820,7 @@ fn convert_events(
 
                 TraceWriter::register_return(writer, ret_val);
                 frame_stack.pop();
+                frame_steps.pop();
                 // Reset per-frame step bookkeeping on close as well so the
                 // caller's next instruction (which resumes after the call)
                 // is judged against the caller's own prior pc/line, not a
@@ -826,7 +863,9 @@ fn convert_events(
                 // call-trace / step-navigation panes would collapse the
                 // entire run to a single step (see
                 // GUI-Test-Stabilization-2026-05.status.org M5).
-                let module_name = current_module.as_deref().unwrap_or("");
+                // The module of the frame that runs: after a call
+                // returns, the caller's again.
+                let module_name = frame_stack.last().map_or("", |k| k.module.as_str());
                 let line = source_map
                     .lookup(module_name, *pc)
                     .map(|(_, line)| line)
@@ -862,20 +901,31 @@ fn convert_events(
                 } else {
                     None
                 };
-                if let Some(line) = line {
-                    // The step belongs to the file of the module whose code
-                    // is running, which in a multi-package transaction is
-                    // rarely the primary source — or, for an instruction
-                    // the compiler inlined from another module, to that
-                    // module's file.
-                    let step_path = frame_stack
+                // The step belongs to the file of the module whose code is
+                // running, which in a multi-package transaction is rarely
+                // the primary source — or, for an instruction the compiler
+                // inlined from another module, to that module's file.  An
+                // instruction with no source position stands on its line
+                // of the module's listing.
+                let position = match line {
+                    Some(line) => Some((
+                        frame_stack
+                            .last()
+                            .and_then(|k| {
+                                k.function(&debug_info)
+                                    .and_then(|fi| fi.pc_path(*pc))
+                                    .or_else(|| k.source_path(&debug_info))
+                            })
+                            .unwrap_or(source_path),
+                        line,
+                        column,
+                    )),
+                    None => frame_stack
                         .last()
-                        .and_then(|k| {
-                            k.function(&debug_info)
-                                .and_then(|fi| fi.pc_path(*pc))
-                                .or_else(|| k.source_path(&debug_info))
-                        })
-                        .unwrap_or(source_path);
+                        .and_then(|k| listings.position(k, *pc))
+                        .map(|(path, line)| (path, line, None)),
+                };
+                if let Some((step_path, line, column)) = position {
                     let line_changed = prev_line != Some(line)
                         || prev_step_file.as_deref().is_some_and(|f| f != step_path);
                     let backward_jump = prev_pc.is_some_and(|p| *pc < p);
@@ -895,6 +945,9 @@ fn convert_events(
                         );
                         prev_line = Some(line);
                         prev_step_file = Some(step_path.to_path_buf());
+                        if let Some((stepped, _)) = frame_steps.last_mut() {
+                            *stepped = true;
+                        }
                     }
                 }
                 prev_pc = Some(*pc);
@@ -1056,6 +1109,19 @@ fn convert_events(
     // Close the implicit toplevel frame opened by `TraceWriter::start`.
     TraceWriter::register_return(writer, NONE_VALUE);
 
+    if !listings.files.is_empty() {
+        let n = listings.files.len();
+        eprintln!(
+            "[codetracer-move-recorder] No source positions for {n} module{}: their steps show \
+             the instructions the trace names (files/listings/ in the recording).",
+            if n == 1 { "" } else { "s" }
+        );
+    }
+    // The listings travel in files/ like every other text.
+    carried.extend(listings.files.into_iter().map(|listing| CarriedText {
+        path: listing.path,
+        text: listing.text,
+    }));
     Ok(carried)
 }
 
@@ -1332,6 +1398,7 @@ fn first_step<'a>(
     events: &[TraceEvent],
     source_map: &SourceMapResolver,
     debug_info: &'a DebugInfo,
+    listings: &'a Listings,
     consult_debug_info: bool,
     source_path: &'a Path,
 ) -> Option<(&'a Path, u32, Option<u32>)> {
@@ -1360,6 +1427,8 @@ fn first_step<'a>(
                     && let Some(line) = function.and_then(|fi| fi.pc_to_line(*pc))
                 {
                     line
+                } else if let Some((path, line)) = listings.position(top, *pc) {
+                    return Some((path, line, None));
                 } else {
                     continue;
                 };
@@ -1389,6 +1458,8 @@ struct FrameKey {
     /// Trace index at which the frame was opened (`Frame::frame_id`).
     frame_id: u64,
     package: String,
+    /// The module's address as the trace names it (`Frame::module`).
+    address: String,
     module: String,
     binary_member_index: u64,
 }
@@ -1398,6 +1469,7 @@ impl FrameKey {
         Self {
             frame_id: frame.frame_id,
             package: frame.version_id.clone(),
+            address: frame.module.address.clone(),
             module: frame.module.name.clone(),
             binary_member_index: frame.binary_member_index,
         }
@@ -1409,6 +1481,167 @@ impl FrameKey {
 
     fn source_path<'a>(&self, debug_info: &'a DebugInfo) -> Option<&'a Path> {
         debug_info.module_source_path(&self.package, &self.module)
+    }
+}
+
+/// A text the recording places steps on when the trace's frames have no
+/// source position: per module, the instructions the trace shows, each
+/// on its own line.  Nothing in it comes from anywhere but the trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// Where the recording names it: relative to the recording's folder,
+    /// `listings/<package>/<module>.listing`.
+    pub path: std::path::PathBuf,
+    pub text: String,
+}
+
+/// The listings of one recording and the line each `(frame, pc)` stands on.
+#[derive(Default)]
+struct Listings {
+    files: Vec<Listing>,
+    /// `(package, module, function index, pc)` -> (file index, line).
+    lines: HashMap<(String, String, u64, u64), (usize, u32)>,
+    /// `(package, module, function index)` -> (file index, line of its
+    /// `fun` header).
+    headers: HashMap<(String, String, u64), (usize, u32)>,
+}
+
+impl Listings {
+    /// Lay out the functions of which no instruction the trace ran has a
+    /// source position (`has_position`), per module.  A function with a
+    /// position anywhere keeps its source; one of its instructions without
+    /// a position is not listed.
+    fn build(events: &[TraceEvent], has_position: impl Fn(&str, &FrameKey, u64) -> bool) -> Self {
+        use std::collections::BTreeMap;
+        // package -> module -> (function index -> (name, pc -> instruction))
+        type Functions = BTreeMap<u64, (String, BTreeMap<u64, String>)>;
+        let mut modules: BTreeMap<(String, String), Functions> = BTreeMap::new();
+        let mut positioned: std::collections::HashSet<(String, String, u64)> =
+            std::collections::HashSet::new();
+        let mut stack: Vec<(FrameKey, String)> = Vec::new();
+        for event in events {
+            match event {
+                TraceEvent::OpenFrame { frame, .. } => {
+                    stack.push((FrameKey::of(frame), frame.function_name.clone()));
+                }
+                TraceEvent::CloseFrame { .. } => {
+                    stack.pop();
+                }
+                TraceEvent::Instruction {
+                    pc, instruction, ..
+                } => {
+                    let Some((key, function)) = stack.last() else {
+                        continue;
+                    };
+                    if has_position(&key.module, key, *pc) {
+                        positioned.insert((
+                            listing_package(key),
+                            key.module.clone(),
+                            key.binary_member_index,
+                        ));
+                        continue;
+                    }
+                    modules
+                        .entry((listing_package(key), key.module.clone()))
+                        .or_default()
+                        .entry(key.binary_member_index)
+                        .or_insert_with(|| (function.clone(), BTreeMap::new()))
+                        .1
+                        .entry(*pc)
+                        .or_insert_with(|| instruction.clone());
+                }
+                _ => {}
+            }
+        }
+        for ((package, module), functions) in modules.iter_mut() {
+            functions.retain(|index, _| {
+                !positioned.contains(&(package.clone(), module.clone(), *index))
+            });
+        }
+        modules.retain(|_, functions| !functions.is_empty());
+        let mut listings = Listings::default();
+        for ((package, module), functions) in modules {
+            let index = listings.files.len();
+            let mut text = format!(
+                "// {package}::{module}: the instructions this recording ran, as its trace names \
+                 them.\n// The trace carries no source positions for this module.\n"
+            );
+            let mut line = 2u32;
+            for (function_index, (name, instructions)) in functions {
+                text.push_str(&format!("\nfun {name}\n"));
+                line += 2;
+                listings.headers.insert(
+                    (package.clone(), module.clone(), function_index),
+                    (index, line),
+                );
+                for (pc, instruction) in instructions {
+                    text.push_str(&format!("    {pc}: {instruction}\n"));
+                    line += 1;
+                    listings.lines.insert(
+                        (package.clone(), module.clone(), function_index, pc),
+                        (index, line),
+                    );
+                }
+            }
+            // A module name is an identifier; anything else in it is
+            // dropped so that the file stays inside its package's folder.
+            let mut file_name: String = module
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if file_name.is_empty() {
+                file_name.push('_');
+            }
+            listings.files.push(Listing {
+                path: Path::new("listings")
+                    .join(&package)
+                    .join(format!("{file_name}.listing")),
+                text,
+            });
+        }
+        listings
+    }
+
+    /// The listing position of `pc` in `key`'s function, if it has one.
+    fn position(&self, key: &FrameKey, pc: u64) -> Option<(&Path, u32)> {
+        let (file, line) = self.lines.get(&(
+            listing_package(key),
+            key.module.clone(),
+            key.binary_member_index,
+            pc,
+        ))?;
+        Some((self.files[*file].path.as_path(), *line))
+    }
+
+    /// The listing line of the `fun` header of `key`'s function.
+    fn header(&self, key: &FrameKey) -> Option<(&Path, u32)> {
+        let (file, line) = self.headers.get(&(
+            listing_package(key),
+            key.module.clone(),
+            key.binary_member_index,
+        ))?;
+        Some((self.files[*file].path.as_path(), *line))
+    }
+}
+
+/// The folder a module's listing goes in: the package that ran
+/// (`version_id`), else the module's address, as letters and digits only
+/// so that no name leaves `listings/`.
+fn listing_package(key: &FrameKey) -> String {
+    let id = if key.package.is_empty() {
+        &key.address
+    } else {
+        &key.package
+    };
+    let clean: String = id
+        .trim_start_matches("0x")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    if clean.is_empty() {
+        "0".to_string()
+    } else {
+        format!("0x{clean}")
     }
 }
 

@@ -205,12 +205,15 @@ fn blank_and_whitespace_lines_between_trace_events_are_skipped() {
 }
 
 #[test]
-fn with_no_resolvable_line_the_trace_and_its_functions_start_on_line_one() {
+fn with_no_resolvable_line_the_trace_starts_on_the_listing_and_its_function_on_line_one() {
+    // The entry step stands at the first instruction, on the trace listing
+    // (line 5: two comment lines, a blank line, `fun f`); a function's own
+    // line is unknown there and stays 1.
     let trace = ndjson(&[open(1, "0x0", "m", "f"), instr(0, "RET"), close(1)]);
     let events = convert(&trace);
     assert_eq!(
         functions(&events),
-        vec![("<toplevel>".to_string(), 1), ("f".to_string(), 1)]
+        vec![("<toplevel>".to_string(), 5), ("f".to_string(), 1)]
     );
 }
 
