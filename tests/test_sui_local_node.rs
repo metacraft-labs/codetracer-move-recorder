@@ -560,9 +560,19 @@ fn assert_carried(moved: &Path, lines: &[(String, i64, String, String)], what: &
     }
 }
 
+/// The variables a function's source declares (parameters and `let`s).
+fn source_names(function: &str) -> &'static [&'static str] {
+    match function {
+        "add_up" => &["n", "sum", "i"],
+        "run" => &["n", "total", "doubled", "after"],
+        _ => &[],
+    }
+}
+
 /// Every step of the package's functions is on the author's file, on the
-/// lines and with the values the source gives, and each function's
-/// parameter stands on that function's own first step.
+/// lines and with the values the source gives, names only variables the
+/// function's source declares, and each function's parameter stands on
+/// that function's own first step.
 fn assert_on_source(rec: &Recording, source_file: &Path, want: &Expected, what: &str) {
     let source = fs::canonicalize(source_file).unwrap();
     // Every step of add_up and run, and every step on the author's file.
@@ -601,6 +611,13 @@ fn assert_on_source(rec: &Recording, source_file: &Path, want: &Expected, what: 
             "{what}: a step of {} is not on the author's file: {step:?}",
             step.function
         );
+        for (name, _) in &step.vars {
+            assert!(
+                source_names(&step.function).contains(&name.as_str()),
+                "{what}: step {step:?} of {} names `{name}`, which its source does not declare",
+                step.function
+            );
+        }
     }
     let lines_of = |f: &str| folded(ours.iter().filter(|s| s.function == f).map(|s| s.line));
     assert_eq!(

@@ -518,6 +518,31 @@ fn unique_int_pairs(doc: &serde_json::Value) -> Vec<(String, i64)> {
 /// coalesces the variants — picking `text` from String/Bool and `r`
 /// from Raw. Per-test assertions now exercise the typed shape directly
 /// where possible (e.g. asserting `kind=="Bool"` and `b==true`).
+/// `(argument name, value as text)` of every call of `function`, in call
+/// order: an Int by its number, a Raw, String or Bool by its text.
+fn call_arg_texts(doc: &serde_json::Value, function: &str) -> Vec<(String, String)> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_entry" && e["function"] == function)
+        .flat_map(|e| e["args"].as_array().expect("call_entry.args").iter())
+        .filter_map(|arg| {
+            let value = &arg["value"];
+            let text = match value["kind"].as_str() {
+                Some("Int") => value["i"].as_i64().map(|i| i.to_string()),
+                Some("Raw") => value["r"].as_str().map(str::to_string),
+                Some("String") | Some("Bool") => value["text"].as_str().map(str::to_string),
+                _ => None,
+            }?;
+            Some((
+                arg["varname"].as_str().expect("arg.varname").to_string(),
+                text,
+            ))
+        })
+        .collect()
+}
+
 fn unique_raw_pairs(doc: &serde_json::Value) -> Vec<(String, String)> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -5394,17 +5419,20 @@ fn test_dynamic_field_test_via_ct_print_full() {
     // the next step, and those still staged when the recording ends attach
     // to the last one (trace-events.md, "Recorder Integration — Staging
     // Values").  The step therefore carries each binding in write order.
-    // The `add(&mut id, key, 42u64)` value argument surfaces as `arg2`,
-    // then the borrow-deref result `v` (local_1) and the `remove` return
-    // binding `removed` (local_2).
+    // The borrow-deref result `v` (local_1) and the `remove` return
+    // binding `removed` (local_2); the `add(&mut id, key, 42u64)` value
+    // argument is in the native's call record.
     let ints = unique_int_pairs(&doc);
     assert_eq!(
         ints,
-        vec![
-            ("arg2".to_string(), 42),
-            ("local_1".to_string(), 42),
-            ("local_2".to_string(), 42),
-        ]
+        vec![("local_1".to_string(), 42), ("local_2".to_string(), 42)]
+    );
+    // The native `add` has no step: its value argument is in its call
+    // record, not among its caller's variables.
+    assert!(
+        call_arg_texts(&doc, "add").contains(&("arg2".to_string(), "42".to_string())),
+        "{:?}",
+        call_arg_texts(&doc, "add")
     );
 }
 
@@ -5621,12 +5649,15 @@ fn test_table_test_via_ct_print_full() {
     // the next step, and those still staged when the recording ends attach
     // to the last one (trace-events.md, "Recorder Integration — Staging
     // Values").  The step therefore carries each binding in write order.
-    // The `add` value argument surfaces as `arg2`, the borrow-deref `v` as
-    // local_2, and the `contains` verdict `present` as local_3.
+    // The borrow-deref `v` surfaces as local_2 and the `contains` verdict
+    // `present` as local_3.  The native `add` has no step: its value
+    // argument `arg2` is in its call record.
     let ints = unique_int_pairs(&doc);
-    assert_eq!(
-        ints,
-        vec![("arg2".to_string(), 100), ("local_2".to_string(), 100)]
+    assert_eq!(ints, vec![("local_2".to_string(), 100)]);
+    assert!(
+        call_arg_texts(&doc, "add").contains(&("arg2".to_string(), "100".to_string())),
+        "{:?}",
+        call_arg_texts(&doc, "add")
     );
     let bools = unique_bool_pairs(&doc);
     assert_eq!(bools, vec![("local_3".to_string(), true)]);
@@ -5782,8 +5813,8 @@ fn test_address_literals_test_via_ct_print_full() {
     // to the last one (trace-events.md, "Recorder Integration — Staging
     // Values").  The step therefore carries each binding in write order.
     // The three literals are written first (local_0 / local_1 / local_2),
-    // then each `id_addr` call contributes its `arg0` and the `_ra` / `_rb`
-    // / `_rc` binding of its return value (local_3 / local_4 / local_5).
+    // then the `_ra` / `_rb` / `_rc` binding of each `id_addr` return value
+    // (local_3 / local_4 / local_5).
     let pairs = unique_raw_pairs(&doc);
     assert_eq!(
         pairs,
@@ -5791,13 +5822,21 @@ fn test_address_literals_test_via_ct_print_full() {
             ("local_0".to_string(), addr_a.to_string()),
             ("local_1".to_string(), addr_b.to_string()),
             ("local_2".to_string(), addr_c.to_string()),
-            ("arg0".to_string(), addr_a.to_string()),
             ("local_3".to_string(), addr_a.to_string()),
-            ("arg0".to_string(), addr_b.to_string()),
             ("local_4".to_string(), addr_b.to_string()),
-            ("arg0".to_string(), addr_c.to_string()),
             ("local_5".to_string(), addr_c.to_string()),
         ],
+    );
+    // Each `id_addr` call runs no instruction in this trace and has no
+    // step: its argument is in its call record, not among its caller's
+    // variables.
+    assert_eq!(
+        call_arg_texts(&doc, "id_addr"),
+        vec![
+            ("arg0".to_string(), addr_a.to_string()),
+            ("arg0".to_string(), addr_b.to_string()),
+            ("arg0".to_string(), addr_c.to_string()),
+        ]
     );
 }
 
@@ -6185,13 +6224,18 @@ fn test_generic_constraints_test_via_ct_print_full() {
     // `ru` (local_2).
     let _ = (cu_type_id, cb_type_id);
     let ints = unique_int_pairs(&doc);
+    assert_eq!(ints, vec![("local_2".to_string(), 42)]);
+    // `store_value` and `discard` run no instruction in this trace and have
+    // no step: their arguments are in their call records, not among their
+    // caller's variables.
+    assert!(
+        call_arg_texts(&doc, "store_value").contains(&("arg0".to_string(), "42".to_string())),
+        "{:?}",
+        call_arg_texts(&doc, "store_value")
+    );
     assert_eq!(
-        ints,
-        vec![
-            ("arg0".to_string(), 42),
-            ("arg0".to_string(), 7),
-            ("local_2".to_string(), 42),
-        ]
+        call_arg_texts(&doc, "discard"),
+        vec![("arg0".to_string(), "7".to_string())]
     );
 }
 
