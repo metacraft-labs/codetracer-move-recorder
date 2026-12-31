@@ -255,7 +255,6 @@ fn write_bundle(
 
     // -- 3. Convert events into writer ----------------------------------------
     let texts = convert(&mut *writer)?;
-    write_recording_files(out_dir, &texts)?;
 
     // -- 4. Finish writing ----------------------------------------------------
     TraceWriter::finish_writing_trace_events(&mut *writer).map_err(|e| eyre!("{e}"))?;
@@ -263,6 +262,10 @@ fn write_bundle(
         .write_meta_dat("codetracer-move-recorder")
         .map_err(|e| eyre!("{e}"))?;
     writer.close().map_err(|e| eyre!("{e}"))?;
+    // After the recording exists: an output folder holds a files/ only
+    // beside a recording, so a run cut short is no reason to refuse the
+    // next one.
+    write_recording_files(out_dir, &texts)?;
 
     Ok(())
 }
@@ -383,14 +386,18 @@ fn convert_events(
 
     // Instructions with no source position, laid out as listings: a frame
     // without positions steps through the instructions the trace shows.
-    let listings = Listings::build(&events, |module, key, pc| {
-        source_map.lookup(module, pc).is_some()
-            || (options.resolve_pc_lines_from_debug_info
-                && key
-                    .function(&debug_info)
-                    .and_then(|fi| fi.pc_to_line(pc))
-                    .is_some())
-    });
+    let listings = Listings::build(
+        &events,
+        |module, key, pc| {
+            source_map.lookup(module, pc).is_some()
+                || (options.resolve_pc_lines_from_debug_info
+                    && key
+                        .function(&debug_info)
+                        .and_then(|fi| fi.pc_to_line(pc))
+                        .is_some())
+        },
+        |key| key.function(&debug_info).is_some(),
+    );
 
     // -- 2. Start the trace ----------------------------------------------------
     //
@@ -613,10 +620,7 @@ fn convert_events(
                 // step first, on its function's header: a call without a
                 // step of its own is placed at the last step, which must
                 // be its caller's, never one of a frame further out.
-                if let Some((stepped @ false, Some((path, line)))) = frame_steps.last_mut() {
-                    TraceWriter::register_step_with_column(writer, path, Line(*line as i64), None);
-                    *stepped = true;
-                }
+                step_on_header(writer, &mut frame_steps);
                 let key = FrameKey::of(frame);
                 let header = listings
                     .header(&key)
@@ -964,6 +968,9 @@ fn convert_events(
             }
 
             TraceEvent::Effect(effect) => {
+                // A value recorded before the frame's first instruction
+                // belongs to a step of that frame: its header.
+                step_on_header(writer, &mut frame_steps);
                 // Filter VM stack temporaries (`stack_top`, `popped`, `%`-prefixed
                 // compiler temps) and redundant `Effect::Read` duplicates when
                 // stepping Move source lines via debug info, while preserving full
@@ -1543,7 +1550,11 @@ impl Listings {
     /// source position (`has_position`), per module.  A function with a
     /// position anywhere keeps its source; one of its instructions without
     /// a position is not listed.
-    fn build(events: &[TraceEvent], has_position: impl Fn(&str, &FrameKey, u64) -> bool) -> Self {
+    fn build(
+        events: &[TraceEvent],
+        has_position: impl Fn(&str, &FrameKey, u64) -> bool,
+        known: impl Fn(&FrameKey) -> bool,
+    ) -> Self {
         use std::collections::BTreeMap;
         // package -> module -> (function index -> (name, pc -> instruction))
         type Functions = BTreeMap<u64, (String, BTreeMap<u64, String>)>;
@@ -1554,7 +1565,18 @@ impl Listings {
         for event in events {
             match event {
                 TraceEvent::OpenFrame { frame, .. } => {
-                    stack.push((FrameKey::of(frame), frame.function_name.clone()));
+                    let key = FrameKey::of(frame);
+                    // A function the debug info does not know is listed
+                    // even when it runs no instruction: its header is
+                    // where the values it records stand.
+                    if !frame.is_native && !known(&key) {
+                        modules
+                            .entry((listing_package(&key), key.module.clone()))
+                            .or_default()
+                            .entry(key.binary_member_index)
+                            .or_insert_with(|| (frame.function_name.clone(), BTreeMap::new()));
+                    }
+                    stack.push((key, frame.function_name.clone()));
                 }
                 TraceEvent::CloseFrame { .. } => {
                     stack.pop();
@@ -1600,14 +1622,14 @@ impl Listings {
             );
             let mut line = 2u32;
             for (function_index, (name, instructions)) in functions {
-                text.push_str(&format!("\nfun {name}\n"));
+                text.push_str(&format!("\nfun {}\n", listing_line(&name)));
                 line += 2;
                 listings.headers.insert(
                     (package.clone(), module.clone(), function_index),
                     (index, line),
                 );
                 for (pc, instruction) in instructions {
-                    text.push_str(&format!("    {pc}: {instruction}\n"));
+                    text.push_str(&format!("    {pc}: {}\n", listing_line(&instruction)));
                     line += 1;
                     listings.lines.insert(
                         (package.clone(), module.clone(), function_index, pc),
@@ -1654,6 +1676,23 @@ impl Listings {
         ))?;
         Some((self.files[*file].path.as_path(), *line))
     }
+}
+
+/// Give the running frame its step on its function's header, when it has
+/// none yet and its header is known.
+fn step_on_header(
+    writer: &mut dyn TraceWriter,
+    frame_steps: &mut [(bool, Option<(std::path::PathBuf, u32)>)],
+) {
+    if let Some((stepped @ false, Some((path, line)))) = frame_steps.last_mut() {
+        TraceWriter::register_step_with_column(writer, path, Line(*line as i64), None);
+        *stepped = true;
+    }
+}
+
+/// One line of a listing: a text from the trace with no line break in it.
+fn listing_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
 }
 
 /// The folder a module's listing goes in: the package that ran

@@ -336,3 +336,50 @@ fn a_frame_that_calls_before_its_first_instruction_steps_on_its_header_first() {
         "{seq:?}"
     );
 }
+
+fn write_local(index: u64, value: u64) -> String {
+    format!(
+        r#"{{"Effect":{{"Write":{{"location":{{"Local":[0,{index}]}},"root_value_after_write":{{"RuntimeValue":{{"value":{{"type":"U64","value":{value}}}}}}}}}}}}}"#
+    )
+}
+
+#[test]
+fn a_frame_that_runs_no_instruction_keeps_its_values_on_its_header() {
+    // The frame records a value, calls a native and records another, and
+    // runs no instruction of its own.
+    let lines = vec![
+        open(1, "0x0", "m", "f", false),
+        write_local(0, 42),
+        open(2, "0x2", "dynamic_field", "add", true),
+        close(2),
+        write_local(1, 7),
+        close(1),
+    ];
+    let trace = ndjson(&lines);
+    let got = steps(&convert(&trace, &SourceMapResolver::empty()));
+    let on_header: Vec<&Step> = got
+        .iter()
+        .filter(|s| s.path == "listings/0x0/m.listing" && s.line == 4)
+        .collect();
+    assert_eq!(on_header.len(), 1, "{got:?}");
+    assert_eq!(on_header[0].vars, ["local_0", "local_1"], "{got:?}");
+    let out = bundle(&trace);
+    let text = std::fs::read_to_string(out.path().join("files/listings/0x0/m.listing")).unwrap();
+    assert_eq!(text.lines().nth(3), Some("fun f"));
+    // CONTROL: the native has no listing.
+    assert!(!out.path().join("files/listings/0x2").exists());
+}
+
+#[test]
+fn a_line_break_in_a_traced_instruction_stays_on_its_line() {
+    let lines = vec![
+        open(1, "0x0", "m", "f", false),
+        instr(0, "A\\nB"),
+        instr(1, "Ret"),
+        close(1),
+    ];
+    let out = bundle(&ndjson(&lines));
+    let text = std::fs::read_to_string(out.path().join("files/listings/0x0/m.listing")).unwrap();
+    assert_eq!(text.lines().nth(4), Some("    0: A B"), "{text}");
+    assert_eq!(text.lines().nth(5), Some("    1: Ret"), "{text}");
+}
