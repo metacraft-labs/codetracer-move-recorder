@@ -53,6 +53,7 @@ use serde::Deserialize;
 use crate::aptos_adapter::{self, AptosRestConfig};
 use crate::converter::{ConverterOptions, MoveChain};
 use crate::move_debug_info::{DebugInfo, normalize_address};
+use crate::project_files::Project;
 use crate::replay::{self, DEFAULT_MAX_TRACE_BYTES, ReplayConversion};
 
 /// Configuration for replaying an Aptos transaction.
@@ -214,6 +215,7 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
         false
     };
 
+    replay::check_replay_file(&Project::of_replay(&dir)?, &trace_file)?;
     let modules = executed_modules(&replay::read_trace_file(&trace_file)?)?;
     let rest = rest_base_url(&config.network);
     // The state the transaction ran on is the ledger state after the
@@ -317,6 +319,7 @@ pub fn convert_aptos_replay_dir_bounded(
         .map(|name| dir.join(name))
         .find(|path| path.is_file())
         .ok_or_else(|| eyre!("no trace.json or trace.json.zst in {}", dir.display()))?;
+    replay::check_replay_file(&Project::of_replay(dir)?, &trace_file)?;
     replay::convert_replay_trace(
         &trace_file,
         out_dir,

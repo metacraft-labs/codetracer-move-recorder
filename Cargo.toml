@@ -45,4 +45,9 @@ sha2 = "0.10"
 # removed when the command finishes.
 tempfile = "3"
 
+# The home folder in the user database, and files opened without following
+# links.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]

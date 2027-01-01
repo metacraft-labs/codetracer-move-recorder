@@ -52,6 +52,8 @@ use walkdir::WalkDir;
 
 use serde::Deserialize;
 
+use crate::project_files::{self, NotTaken, Project, shown};
+
 /// Per-function debug info extracted from `<Module>.json`.
 #[derive(Debug, Clone)]
 pub struct FunctionDebugInfo {
@@ -224,13 +226,16 @@ impl DebugInfo {
     /// fixtures without a real `build/` directory continue to work
     /// unchanged.
     pub fn discover(source_path: &Path) -> Self {
-        match Self::try_discover(source_path) {
-            Ok(info) => info,
-            Err(_) => Self::empty(),
-        }
+        Self::try_discover(source_path, None).unwrap_or_else(|_| Self::empty())
     }
 
-    fn try_discover(source_path: &Path) -> Result<Self, std::io::Error> {
+    /// [`discover`](Self::discover) for a source the user named, which can
+    /// be outside of the package's project ([`crate::project_files`]).
+    pub fn discover_for_named(source_path: &Path) -> Self {
+        Self::try_discover(source_path, Some(source_path)).unwrap_or_else(|_| Self::empty())
+    }
+
+    fn try_discover(source_path: &Path, named: Option<&Path>) -> Result<Self, std::io::Error> {
         // The Sui Move build layout places debug info at
         //   <package_root>/build/<PackageName>/debug_info/<Module>.json
         // and the source file lives at
@@ -242,7 +247,7 @@ impl DebugInfo {
             let build_dir = dir.join("build");
             if build_dir.is_dir() {
                 let mut store = Self::empty();
-                store.load_from_build_dir(&build_dir)?;
+                store.load_from_build_dir(&build_dir, named)?;
                 return Ok(store);
             }
             cursor = dir.parent();
@@ -250,7 +255,11 @@ impl DebugInfo {
         Ok(Self::empty())
     }
 
-    fn load_from_build_dir(&mut self, build_dir: &Path) -> Result<(), std::io::Error> {
+    fn load_from_build_dir(
+        &mut self,
+        build_dir: &Path,
+        named: Option<&Path>,
+    ) -> Result<(), std::io::Error> {
         // build/ has one subdirectory per package; each carries its own
         // debug_info/.  Walk all of them — typical packages declare
         // exactly one but resource-heavy fixtures can split across
@@ -259,13 +268,13 @@ impl DebugInfo {
             let pkg = pkg?;
             let info_dir = pkg.path().join("debug_info");
             if info_dir.is_dir() {
-                self.load_from_info_dir(&info_dir);
+                self.load_from_info_dir(&info_dir, named);
             }
         }
         Ok(())
     }
 
-    fn load_from_info_dir(&mut self, info_dir: &Path) {
+    fn load_from_info_dir(&mut self, info_dir: &Path, named: Option<&Path>) {
         let Ok(entries) = fs::read_dir(info_dir) else {
             return;
         };
@@ -274,7 +283,9 @@ impl DebugInfo {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Some((module_name, info)) = parse_module_debug_json(&path) {
+            if let Some((_, module_name, info, _)) =
+                parse_module_debug_json_with_address(&path, named)
+            {
                 self.modules.insert(module_name, info);
             }
         }
@@ -299,6 +310,15 @@ impl DebugInfo {
     pub fn from_sui_replay_dir(
         replay_dir: &Path,
     ) -> std::io::Result<(Self, Vec<ReplayModuleRejection>)> {
+        Self::from_sui_replay_dir_in(replay_dir, &Project::of_replay(replay_dir)?)
+    }
+
+    /// The same for a transaction's folder in `project`, the folder that
+    /// holds one for each replayed transaction.
+    pub fn from_sui_replay_dir_in(
+        replay_dir: &Path,
+        project: &Project,
+    ) -> std::io::Result<(Self, Vec<ReplayModuleRejection>)> {
         let mut store = Self::empty();
         let mut rejected = Vec::new();
         for pkg in fs::read_dir(replay_dir)? {
@@ -320,7 +340,7 @@ impl DebugInfo {
                 let relative = Path::new(&pkg_name)
                     .join("bytecode")
                     .join(json.with_extension("mvb").file_name().unwrap_or_default());
-                match parse_replay_module(&json, relative) {
+                match parse_replay_module(&json, relative, project) {
                     Ok((module, info)) => {
                         store.by_package.insert((package.clone(), module), info);
                     }
@@ -359,6 +379,8 @@ impl DebugInfo {
     ) -> std::io::Result<(Self, Vec<ReplayModuleRejection>)> {
         let mut store = Self::empty();
         let mut rejected = Vec::new();
+        let project = Project::of_replay(replay_dir)?;
+        let mut is_said = false;
         let mut packages: Vec<_> = fs::read_dir(replay_dir)?.collect::<Result<_, _>>()?;
         packages.sort_by_key(|e| e.file_name());
         for pkg in packages {
@@ -378,7 +400,9 @@ impl DebugInfo {
                 };
                 let source_map = pkg.path().join("source").join(format!("{module}.json"));
                 if source_map.is_file() {
-                    match parse_aptos_source_module(replay_dir, &pkg_name, &package, module) {
+                    match parse_aptos_source_module(
+                        replay_dir, &pkg_name, &package, module, &project,
+                    ) {
                         Ok(info) => {
                             store
                                 .by_package
@@ -395,13 +419,21 @@ impl DebugInfo {
                     path: path.clone(),
                     reason,
                 };
-                let text = match fs::read_to_string(&path) {
+                let text = match project.read(&path) {
                     Ok(text) => text,
                     Err(e) => {
                         rejected.push(reject(e.to_string()));
                         continue;
                     }
                 };
+                if !is_said {
+                    is_said = true;
+                    eprintln!(
+                        "[codetracer-move-recorder] The disassemblies (.mv.masm) in {} are used \
+                         as they are; they are not compared with the bytecode.",
+                        shown(replay_dir)
+                    );
+                }
                 match parse_aptos_disassembly(&text) {
                     Ok(parsed)
                         if normalize_address(&parsed.address) == package
@@ -529,12 +561,12 @@ impl SourceModule {
             .info
             .source_path
             .as_deref()
-            .map_or_else(|| "?".to_string(), |p| p.display().to_string());
+            .map_or_else(|| "?".to_string(), shown);
         format!(
             "0x{}::{} ({file}, built at {})",
             self.address,
-            self.name,
-            self.debug_info.display()
+            shown(Path::new(&self.name)),
+            shown(&self.debug_info)
         )
     }
 }
@@ -709,7 +741,7 @@ fn collect_source_modules(dir: &Path, modules: &mut Vec<SourceModule>) {
                     continue;
                 }
                 if let Some((address, name, info, unplaced_positions)) =
-                    parse_module_debug_json_with_address(&path)
+                    parse_module_debug_json_with_address(&path, None)
                 {
                     let bytecode = info_dir
                         .parent()
@@ -736,6 +768,7 @@ fn collect_source_modules(dir: &Path, modules: &mut Vec<SourceModule>) {
 fn parse_replay_module(
     json: &Path,
     recorded_path: PathBuf,
+    project: &Project,
 ) -> Result<(String, ModuleDebugInfo), ReplayModuleRejection> {
     use sha2::{Digest, Sha256};
 
@@ -743,11 +776,13 @@ fn parse_replay_module(
         json: json.to_path_buf(),
         reason,
     };
-    let bytes = fs::read(json).map_err(|e| unreadable(e.to_string()))?;
-    let raw: RawDebugInfo =
-        serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    let raw: RawDebugInfo = project
+        .read_json(json)
+        .map_err(|e| unreadable(e.to_string()))?;
     let mvb = json.with_extension("mvb");
-    let source_bytes = fs::read(&mvb).map_err(|e| unreadable(format!("{}: {e}", mvb.display())))?;
+    let source_bytes = project
+        .read_bytes(&mvb)
+        .map_err(|e| unreadable(format!("{}: {e}", mvb.display())))?;
 
     let expected = raw
         .definition_location
@@ -977,24 +1012,43 @@ fn strip_label(line: &str) -> &str {
     line
 }
 
-/// Parse a single `<Module>.json` debug-info file.  Returns
-/// `(module_short_name, ModuleDebugInfo)` on success, `None` if the
-/// file is malformed or missing required fields.
-fn parse_module_debug_json(path: &Path) -> Option<(String, ModuleDebugInfo)> {
-    parse_module_debug_json_with_address(path).map(|(_, name, info, _)| (name, info))
+/// The package whose build holds `<Module>.json`, and that debug info.
+/// `None` if the file is malformed, or a link leads out of the project to
+/// it.
+fn read_module_debug_json(path: &Path) -> Option<(PathBuf, Project, RawDebugInfo)> {
+    let package_root = path // <Module>.json
+        .parent() // debug_info/
+        .and_then(Path::parent) // <PackageName>/
+        .and_then(Path::parent) // build/
+        .and_then(Path::parent)?; // <package_root>
+    let project = Project::of_package(package_root).ok()?;
+    match project.read_json(path) {
+        Ok(raw) => Some((package_root.to_path_buf(), project, raw)),
+        Err(NotTaken::Missing(_)) => None,
+        Err(NotTaken::Refused(reason)) => {
+            project_files::warn_of_data(path, &reason);
+            None
+        }
+    }
 }
 
-/// Also returns how many instruction positions name a file whose text
-/// was not found (see [`SourceModule::unplaced_positions`]).
+/// Parse a single `<Module>.json` debug-info file.  Returns the module's
+/// address and short name, its [`ModuleDebugInfo`], and how many
+/// instruction positions name a file whose text was not found (see
+/// [`SourceModule::unplaced_positions`]).  `None` if the file is malformed
+/// or missing required fields.  `named` is the source the user named.
 fn parse_module_debug_json_with_address(
     path: &Path,
+    named: Option<&Path>,
 ) -> Option<(String, String, ModuleDebugInfo, usize)> {
-    let bytes = fs::read(path).ok()?;
-    let raw: RawDebugInfo = serde_json::from_slice(&bytes).ok()?;
+    let (package_root, mut project, raw) = read_module_debug_json(path)?;
+    if let Some(named) = named {
+        project = project.and_named(named);
+    }
 
     let module_address = raw.module_name.first().cloned().unwrap_or_default();
     let module_short_name = raw.module_name.get(1).cloned()?;
-    let from_file_path = raw.from_file_path.clone().unwrap_or_default();
+    let from_file_path = absolute(raw.from_file_path.clone().unwrap_or_default());
 
     // `from_file_path` records the *absolute* source path as it was on the
     // machine that compiled the package.  Prefer it, but it is not
@@ -1007,22 +1061,16 @@ fn parse_module_debug_json_with_address(
     //   <package_root>/sources/<Module>.move
     // so the function/parameter-name extraction still works regardless of
     // where (or on which OS) the package was originally built.
+    // Both have to be Move sources of the package's project.
     // The path the text is kept under is the file it was read from.
-    let (source_path, source_text) = fs::read_to_string(&from_file_path)
-        .ok()
-        .map(|text| (from_file_path.clone(), text))
-        .or_else(|| {
-            let package_root = path // <Module>.json
-                .parent() // debug_info/
-                .and_then(Path::parent) // <PackageName>/
-                .and_then(Path::parent) // build/
-                .and_then(Path::parent)?; // <package_root>
-            let candidate = package_root
-                .join("sources")
-                .join(format!("{module_short_name}.move"));
-            let text = fs::read_to_string(&candidate).ok()?;
-            Some((candidate, text))
-        })?;
+    let in_package = package_root
+        .join("sources")
+        .join(format!("{module_short_name}.move"));
+    let mut files = vec![from_file_path, in_package];
+    files.dedup();
+    let (source_path, source_text) = files
+        .into_iter()
+        .find_map(|file| project.read_or_warn(&file).map(|text| (file, text)))?;
     let source_path = Some(source_path);
     // Code inlined from another file (a macro's body, `vector::do!` and
     // the like) is positioned in that file, named by its SHA-256.  The
@@ -1041,12 +1089,9 @@ fn parse_module_debug_json_with_address(
                 for entry in WalkDir::new(copies).into_iter().filter_map(|e| e.ok()) {
                     let file = entry.path();
                     if file.extension().and_then(|e| e.to_str()) == Some("move")
-                        && let Ok(bytes) = fs::read(file)
+                        && let Some(text) = project.read_or_warn(file)
                     {
-                        let hash = sha256(&bytes);
-                        if let Ok(text) = String::from_utf8(bytes) {
-                            index.insert(hash, (file.to_path_buf(), text));
-                        }
+                        index.insert(sha256(text.as_bytes()), (file.to_path_buf(), text));
                     }
                 }
             }
@@ -1057,6 +1102,15 @@ fn parse_module_debug_json_with_address(
     let mut unplaced = 0;
     let (_, info) = build_module(raw, &source_text, source_path, &mut resolve, &mut unplaced)?;
     Some((module_address, module_short_name, info, unplaced))
+}
+
+/// The path of a source as a recording lists it. A relative one starts where
+/// the recorder runs, which the recording doesn't say, so it is made absolute.
+fn absolute(path: PathBuf) -> PathBuf {
+    if path.as_os_str().is_empty() || path.has_root() {
+        return path;
+    }
+    std::env::current_dir().map_or(path.clone(), |here| here.join(path))
 }
 
 /// Lower-case hex SHA-256 of `bytes`, as debug info writes `file_hash`.
@@ -1071,10 +1125,8 @@ fn sha256(bytes: &[u8]) -> String {
 /// Whether the text `info` places its lines on has the SHA-256 the debug
 /// info at `debug_json` records for it.  `false` when either is missing.
 fn source_is_the_built_text(debug_json: &Path, info: &ModuleDebugInfo) -> bool {
-    let recorded = fs::read(debug_json)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<RawDebugInfo>(&bytes).ok())
-        .and_then(|raw| raw.definition_location.and_then(|loc| loc.file_hash));
+    let recorded = read_module_debug_json(debug_json)
+        .and_then(|(_, _, raw)| raw.definition_location.and_then(|loc| loc.file_hash));
     // The bytes the module's lines were computed from, not the file read
     // again: those are what the recording carries.
     let text = info
@@ -1430,6 +1482,7 @@ fn parse_aptos_source_module(
     pkg_name: &str,
     package: &str,
     module: &str,
+    project: &Project,
 ) -> Result<ModuleDebugInfo, String> {
     use std::path::Component;
 
@@ -1437,8 +1490,7 @@ fn parse_aptos_source_module(
         .join(pkg_name)
         .join("source")
         .join(format!("{module}.json"));
-    let bytes = fs::read(&json).map_err(|e| e.to_string())?;
-    let doc: RawAptosSourceMap = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let doc: RawAptosSourceMap = project.read_json(&json).map_err(|e| e.to_string())?;
     if doc.format != APTOS_SOURCE_MAP_FORMAT {
         return Err(format!(
             "format '{}', not '{APTOS_SOURCE_MAP_FORMAT}'",
@@ -1453,7 +1505,9 @@ fn parse_aptos_source_module(
         .join(pkg_name)
         .join("bytecode")
         .join(format!("{module}.mv"));
-    let code = fs::read(&mv).map_err(|e| format!("{}: {e}", mv.display()))?;
+    let code = project
+        .read_data(&mv)
+        .map_err(|e| format!("{}: {e}", mv.display()))?;
     let actual = sha256(&code);
     if !actual.eq_ignore_ascii_case(&doc.bytecode_sha256) {
         return Err(format!(
@@ -1476,7 +1530,9 @@ fn parse_aptos_source_module(
                 "names {relative}, which is not inside the replay directory"
             ));
         }
-        let content = fs::read(replay_dir.join(path)).map_err(|e| format!("{relative}: {e}"))?;
+        let content = project
+            .read_bytes(&replay_dir.join(path))
+            .map_err(|e| format!("{relative}: {e}"))?;
         let actual = sha256(&content);
         if !actual.eq_ignore_ascii_case(hash) {
             return Err(format!("names {relative} as {hash}, and it is {actual}"));

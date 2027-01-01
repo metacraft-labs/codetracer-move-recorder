@@ -16,6 +16,7 @@ use crate::move_types::{
     Effect, ExternalEffect, Location, RootLocation, SerializableMoveValue, TraceEvent, TraceValue,
     VersionHeader,
 };
+use crate::project_files::{self, NotTaken, Project, shown};
 use crate::source_map::SourceMapResolver;
 
 /// The on-disk container produced by the recorder is always the canonical
@@ -67,11 +68,21 @@ pub struct ConverterOptions {
     /// `0x1::transaction_validation`, a Sui one never does.
     pub chain: Option<MoveChain>,
 
-    /// The primary source path only names the recording (a replay of
-    /// non-Move commands, `transaction.mvb`): it is not read from disk, so
-    /// a file of that name in the working directory is never carried.
+    /// The primary source path only names the recording (a replay, whose
+    /// texts come with its debug info): it is not read from disk, so a file
+    /// of that name in the working directory is never carried.
     pub primary_names_no_file: bool,
+
+    /// Nobody named the primary source path: it was made from the trace
+    /// file's name.  The text of such a file is taken only from the trace's
+    /// project ([`crate::project_files`]).
+    pub primary_is_derived: bool,
 }
+
+/// The path of what a recording has no file for: its source is not used, and
+/// no listing stands for it. No system has a file with such a path, and it
+/// gives no name below `files/` ([`recording_file_name`]).
+const NO_SOURCE: &str = "source-not-used.move/..";
 
 /// The chain a Move trace was recorded on.  Both write the same
 /// move-trace-format NDJSON, but their frameworks differ.
@@ -164,15 +175,10 @@ pub fn convert_trace_with_options(
     out_dir: &Path,
     options: ConverterOptions,
 ) -> Result<()> {
-    write_bundle(source_path, out_dir, None, |writer| {
-        convert_events(
-            trace_data,
-            source_map,
-            source_path,
-            writer,
-            options,
-            DebugInfo::discover(source_path),
-        )
+    let primary = Primary::read(source_path, &options);
+    write_bundle(primary.program(source_path), out_dir, None, |writer| {
+        let debug_info = package_debug_info(source_path, &options);
+        convert_events(trace_data, source_map, primary, writer, options, debug_info)
     })
 }
 
@@ -193,11 +199,13 @@ pub fn convert_trace_with_debug_info(
     recording_id: Option<&str>,
 ) -> Result<()> {
     let options = options.with_debug_info_source_lines();
-    write_bundle(source_path, out_dir, recording_id, |writer| {
+    let primary = Primary::read(source_path, &options);
+    let program = primary.program(source_path);
+    write_bundle(program, out_dir, recording_id, |writer| {
         convert_events(
             trace_data,
             &SourceMapResolver::empty(),
-            source_path,
+            primary,
             writer,
             options,
             debug_info,
@@ -307,11 +315,11 @@ pub fn convert_trace_into_writer_with_options(
     // `local_<N>` / `argN` strings.  Synthetic NDJSON fixtures (where
     // no `build/` exists) get an empty store and the converter
     // gracefully falls back to the synthetic names.
-    let debug_info = DebugInfo::discover(source_path);
+    let debug_info = package_debug_info(source_path, &options);
     convert_events(
         trace_data,
         source_map,
-        source_path,
+        Primary::read(source_path, &options),
         writer,
         options,
         debug_info,
@@ -332,7 +340,7 @@ pub fn convert_trace_into_writer_with_debug_info(
     convert_events(
         trace_data,
         &SourceMapResolver::empty(),
-        source_path,
+        Primary::read(source_path, &options),
         writer,
         options.with_debug_info_source_lines(),
         debug_info,
@@ -343,7 +351,7 @@ pub fn convert_trace_into_writer_with_debug_info(
 fn convert_events(
     trace_data: &[u8],
     source_map: &SourceMapResolver,
-    source_path: &Path,
+    primary: Primary,
     writer: &mut dyn TraceWriter,
     options: ConverterOptions,
     debug_info: DebugInfo,
@@ -384,6 +392,12 @@ fn convert_events(
         MoveChain::Sui => HashMap::new(),
     };
 
+    let Primary {
+        path: source_path,
+        text: primary_text,
+        is_refused,
+    } = primary;
+
     // Instructions with no source position, laid out as listings: a frame
     // without positions steps through the instructions the trace shows.
     let listings = Listings::build(
@@ -398,6 +412,14 @@ fn convert_events(
         },
         |key| key.function(&debug_info).is_some(),
     );
+
+    // A source that is not used is not listed: what has no position of its
+    // own is on a listing then, if there is one.
+    let first_listing = listings.files.first().map(|listing| listing.path.clone());
+    let source_path = match &first_listing {
+        Some(listing) if is_refused => listing,
+        _ => source_path,
+    };
 
     // -- 2. Start the trace ----------------------------------------------------
     //
@@ -468,8 +490,9 @@ fn convert_events(
     //      `from_file_path` (or its canonical `sources/<Module>.move`
     //      fallback), or a `sui replay` disassembly, with the line-length
     //      table computed at load time.
-    //   2. The primary source path passed in (always registered, even
-    //      when no instruction lands on it — keeps metadata coherent).
+    //   2. The primary source path passed in (registered even when no
+    //      instruction lands on it — keeps metadata coherent), unless its
+    //      file is not used.
     let mut registered_paths: HashMap<std::path::PathBuf, ()> = HashMap::new();
     let mut register = |writer: &mut dyn TraceWriter, path: &Path, lengths: &[u32]| {
         if registered_paths.contains_key(path) {
@@ -479,7 +502,7 @@ fn convert_events(
             eprintln!(
                 "[codetracer-move-recorder] register_path_with_line_lengths failed for \
                  {}: {} (column resolution will fall back to None for this file)",
-                path.display(),
+                shown(path),
                 err,
             );
         }
@@ -495,18 +518,13 @@ fn convert_events(
         let lengths = crate::move_debug_info::compute_line_lengths(&listing.text);
         register(writer, &listing.path, &lengths);
     }
-    // Read once: the same text gives the line table and the copy the
-    // recording carries.
-    let primary_text = if options.primary_names_no_file {
-        None
-    } else {
-        std::fs::read_to_string(source_path).ok()
-    };
     let primary_lengths = primary_text
         .as_deref()
         .map(crate::move_debug_info::compute_line_lengths)
         .unwrap_or_default();
-    register(writer, source_path, &primary_lengths);
+    if !is_refused {
+        register(writer, source_path, &primary_lengths);
+    }
 
     // The texts the recording names, to be carried in its `files/` folder.
     let mut carried: Vec<CarriedText> = debug_info
@@ -1148,10 +1166,76 @@ fn convert_events(
         path: listing.path,
         text: listing.text,
     }));
+    carried.retain(|c| stepped_paths.contains(&c.path));
     // A recording is passed on: it carries the files its steps stand on,
     // not every module the run loaded.
-    carried.retain(|c| stepped_paths.contains(&c.path));
     Ok(carried)
+}
+
+/// The debug info of the package `source_path` is in.
+fn package_debug_info(source_path: &Path, options: &ConverterOptions) -> DebugInfo {
+    if options.primary_is_derived {
+        DebugInfo::discover(source_path)
+    } else {
+        DebugInfo::discover_for_named(source_path)
+    }
+}
+
+/// The recording's primary source. Read once: the same text gives the line
+/// table and the copy the recording carries.
+struct Primary<'a> {
+    path: &'a Path,
+    text: Option<String>,
+    /// The file is there and is not used: `path` is not its path.
+    is_refused: bool,
+}
+
+impl<'a> Primary<'a> {
+    fn read(path: &'a Path, options: &ConverterOptions) -> Self {
+        if options.primary_names_no_file {
+            return Self {
+                path,
+                text: None,
+                is_refused: false,
+            };
+        }
+        let text = if options.primary_is_derived {
+            Project::of_package(path.parent().unwrap_or(path))
+                .map_err(|e| NotTaken::Missing(e.to_string()))
+                .and_then(|project| match project.read(path) {
+                    Err(NotTaken::Refused(reason)) if !project.has_folder() => Err(
+                        NotTaken::Refused(format!("{reason}; name it with --source")),
+                    ),
+                    other => other,
+                })
+        } else {
+            project_files::read_named(path)
+        };
+        if let Err(NotTaken::Refused(reason)) = &text {
+            project_files::warn(path, reason);
+            // Nor does the recording list it.
+            return Self {
+                path: Path::new(NO_SOURCE),
+                text: None,
+                is_refused: true,
+            };
+        }
+        Self {
+            path,
+            text: text.ok(),
+            is_refused: false,
+        }
+    }
+
+    /// The path that names the recording. Of a file that is not used it is
+    /// the name as it was given, and not where a link leads.
+    fn program(&self, given: &'a Path) -> &'a Path {
+        if !self.is_refused {
+            given
+        } else {
+            given.file_stem().map_or(given, Path::new)
+        }
+    }
 }
 
 /// A text the recording names in its path list, with the bytes its lines
@@ -1234,7 +1318,7 @@ fn write_recording_files(out_dir: &Path, texts: &[CarriedText]) -> Result<()> {
         eprintln!(
             "[codetracer-move-recorder] warning: {} stands for two different texts; neither is \
              carried in the recording",
-            name.display()
+            shown(name)
         );
     }
     for carried in texts {
@@ -1242,7 +1326,7 @@ fn write_recording_files(out_dir: &Path, texts: &[CarriedText]) -> Result<()> {
             eprintln!(
                 "[codetracer-move-recorder] warning: {} is not carried in the recording: its \
                  name leaves the recording's files/ folder",
-                carried.path.display()
+                shown(&carried.path)
             );
         }
     }
@@ -1252,7 +1336,7 @@ fn write_recording_files(out_dir: &Path, texts: &[CarriedText]) -> Result<()> {
         if let Err(reason) = write_below(&root, carried) {
             eprintln!(
                 "[codetracer-move-recorder] warning: {} is not carried in the recording: {reason}",
-                carried.path.display()
+                shown(&carried.path)
             );
         }
     }

@@ -51,6 +51,7 @@ use eyre::{WrapErr, bail, eyre};
 use codetracer_move_recorder::aptos_adapter;
 use codetracer_move_recorder::aptos_replay::{self, AptosReplayConfig};
 use codetracer_move_recorder::converter;
+use codetracer_move_recorder::project_files::{Project, shown};
 use codetracer_move_recorder::replay::{self, ReplayConfig};
 use codetracer_move_recorder::source_map::SourceMapResolver;
 
@@ -362,21 +363,21 @@ fn run_move_test_with_trace(cli: &str, package_root: &Path) -> eyre::Result<Path
         .wrap_err_with(|| {
             format!(
                 "failed to spawn `{cli} move test --trace` for package {}",
-                package_root.display()
+                shown(package_root)
             )
         })?;
 
     if !status.success() {
         bail!(
             "`{cli} move test --trace` failed for package {} (exit status: {status})",
-            package_root.display()
+            shown(package_root)
         );
     }
 
     if !traces_dir.is_dir() {
         bail!(
             "`{cli} move test --trace` did not produce a traces/ directory under {}",
-            package_root.display()
+            shown(package_root)
         );
     }
 
@@ -393,7 +394,7 @@ fn run_move_test_with_trace(cli: &str, package_root: &Path) -> eyre::Result<Path
 /// Returns the selected trace file's path.
 fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBuf> {
     let mut candidates: Vec<PathBuf> = fs::read_dir(traces_dir)
-        .wrap_err_with(|| format!("failed to read trace dir {}", traces_dir.display()))?
+        .wrap_err_with(|| format!("failed to read trace dir {}", shown(traces_dir)))?
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .filter(|p| {
@@ -407,7 +408,7 @@ fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBu
     if candidates.is_empty() {
         bail!(
             "no Move trace files found in {} — did `move test --trace` succeed?",
-            traces_dir.display()
+            shown(traces_dir)
         );
     }
 
@@ -440,7 +441,7 @@ fn pick_trace_file(traces_dir: &Path, source_path: &Path) -> eyre::Result<PathBu
 /// buffer ready for conversion.
 fn load_trace_bytes(trace_file: &Path) -> eyre::Result<Vec<u8>> {
     let raw_bytes = fs::read(trace_file)
-        .wrap_err_with(|| format!("Failed to read trace file: {}", trace_file.display()))?;
+        .wrap_err_with(|| format!("Failed to read trace file: {}", shown(trace_file)))?;
     if trace_file.extension().is_some_and(|ext| ext == "zst") {
         let mut decoder =
             zstd::Decoder::new(raw_bytes.as_slice()).wrap_err("Failed to create zstd decoder")?;
@@ -476,12 +477,12 @@ fn record_from_move_source(
     let package_root = find_move_package_root(source).ok_or_else(|| {
         eyre!(
             "could not locate a Move.toml package manifest at or above {}",
-            source.display()
+            shown(source)
         )
     })?;
     eprintln!(
         "codetracer-move-recorder: tracing Move package at {}",
-        package_root.display()
+        shown(&package_root)
     );
 
     let cli = detect_move_cli()?;
@@ -489,9 +490,12 @@ fn record_from_move_source(
     let trace_file = pick_trace_file(&traces_dir, source)?;
     eprintln!(
         "codetracer-move-recorder: converting trace {}",
-        trace_file.display()
+        shown(&trace_file)
     );
 
+    Project::of_package(&package_root)?
+        .check(&trace_file)
+        .map_err(|e| eyre!("{} is not used: {e}", shown(&trace_file)))?;
     let trace_data = load_trace_bytes(&trace_file)?;
 
     // The conversion needs a representative source path so the resulting
@@ -587,6 +591,10 @@ fn main() -> eyre::Result<()> {
 
                 // Determine source path (use provided --source or derive
                 // from trace file).
+                let options = converter::ConverterOptions {
+                    primary_is_derived: source.is_none(),
+                    ..Default::default()
+                };
                 let source_path =
                     source.unwrap_or_else(|| trace_file.with_extension("").with_extension("move"));
 
@@ -594,7 +602,13 @@ fn main() -> eyre::Result<()> {
                 // come in a later milestone when we parse .mvsm files.
                 let source_map = SourceMapResolver::empty();
 
-                converter::convert_trace(&trace_data, &source_map, &source_path, &out_dir)?;
+                converter::convert_trace_with_options(
+                    &trace_data,
+                    &source_map,
+                    &source_path,
+                    &out_dir,
+                    options,
+                )?;
             }
 
             eprintln!("Trace files written to {}", out_dir.display());

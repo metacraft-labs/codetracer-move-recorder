@@ -58,6 +58,16 @@ A recording carries the text of every file its steps stand on in
 path with its root dropped, a disassembly by its name in the replay folder),
 so the folder opens on another computer.
 
+The text of a package's source is taken only from a `.move` file, links
+followed, in the package's project: the nearest folder above it with a
+`.git`, else with a `Move.toml`, else the package's own. The home folder and
+those above it are no project. The source you name yourself can be anywhere,
+and is used wherever the debug info names it too.
+A replayed transaction's texts are the `.mvb`, `.masm` and `.move` files in
+its replay folder, and none behind a link; sources you put there go into the
+recording too. Debug info and traces are read from the same folders. A file
+that is not used is named in a warning, and the recording doesn't list it.
+
 A function the recording has no source positions for steps through the
 instructions its trace shows, one step per instruction, on
 `files/listings/<package>/<module>.listing`; the run says on stderr how many
@@ -126,6 +136,7 @@ The recorder is organized into the following modules:
 * `move_debug_info.rs` — per-pc lines and local names from Sui debug info and
   Aptos disassembly
 * `move_types.rs` — Sui Move trace v3 schema types
+* `project_files.rs` — the files whose text a recording may carry
 * `source_map.rs` / `source_lookup.rs` — Move source-map + filesystem source discovery
 
 ### Examples

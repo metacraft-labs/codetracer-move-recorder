@@ -826,6 +826,77 @@ fn control_a_text_the_map_was_not_made_for_is_refused() {
     );
 }
 
+/// The texts that a recording of `dir` carries, by their names.
+fn carried(dir: &Path) -> HashMap<PathBuf, String> {
+    let out = tempfile::tempdir().unwrap();
+    convert_aptos_replay_dir(dir, out.path()).unwrap();
+    let files = out.path().join("files");
+    walkdir::WalkDir::new(&files)
+        .into_iter()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            let name = entry.path().strip_prefix(&files).unwrap();
+            let text = fs::read_to_string(entry.path()).unwrap();
+            (name.to_path_buf(), text)
+        })
+        .collect()
+}
+
+#[test]
+fn a_kept_folder_recorded_again_keeps_its_texts() {
+    let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_with_source_map(|_, _| {});
+    let first = carried(dir.path());
+    assert_eq!(first[&source_rel("chain_id")], CHAIN_ID_MOVE);
+    assert_eq!(first[&source_rel("inlined")], INLINED_MOVE);
+    assert!(first.contains_key(&masm_path("timestamp")));
+    assert_eq!(carried(dir.path()), first);
+}
+
+/// A source or a disassembly is an ordinary file in the replay's folder.
+#[cfg(unix)]
+#[test]
+fn a_text_that_is_not_in_the_folder_is_not_carried() {
+    use std::os::unix::fs::symlink;
+    let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let outside = tempfile::tempdir().unwrap();
+    let inlined = outside.path().join("inlined.move");
+    fs::write(&inlined, INLINED_MOVE).unwrap();
+    let hash = sha256_hex(INLINED_MOVE.as_bytes());
+    let linked = fixture_with_source_map(|root, _| {
+        fs::remove_file(root.join(source_rel("inlined"))).unwrap();
+        symlink(&inlined, root.join(source_rel("inlined"))).unwrap();
+    });
+    let linked_folder = fixture_with_source_map(|root, map| {
+        symlink(outside.path(), root.join("beside")).unwrap();
+        map["source_files"][&hash] = serde_json::json!("beside/inlined.move");
+    });
+    let led_out = fixture_with_source_map(|root, map| {
+        let up = "../".repeat(root.components().count());
+        let path = format!("{up}{}", inlined.strip_prefix("/").unwrap().display());
+        map["source_files"][&hash] = serde_json::json!(path);
+    });
+    let linked_map = fixture_with_source_map(|_, _| {});
+    let map = Path::new(&source_rel("chain_id")).with_extension("json");
+    fs::rename(linked_map.path().join(&map), outside.path().join("m.json")).unwrap();
+    symlink(outside.path().join("m.json"), linked_map.path().join(&map)).unwrap();
+    for dir in [&linked, &linked_folder, &led_out, &linked_map] {
+        let texts = carried(dir.path());
+        assert!(!texts.values().any(|text| text == INLINED_MOVE));
+        // The module is on its disassembly again.
+        assert!(!texts.contains_key(&source_rel("chain_id")));
+        assert!(texts.contains_key(&masm_path("chain_id")));
+    }
+
+    let masm = linked.path().join(masm_path("timestamp"));
+    let moved = outside.path().join("timestamp.mv.masm");
+    fs::copy(&masm, &moved).unwrap();
+    fs::remove_file(&masm).unwrap();
+    symlink(&moved, &masm).unwrap();
+    assert!(!carried(linked.path()).contains_key(&masm_path("timestamp")));
+}
+
 // ---- kept `--replay-dir` belongs to one network and version ----
 //
 // MOCK JUSTIFICATION: `aptos` and `curl` are replaced by small shell scripts.

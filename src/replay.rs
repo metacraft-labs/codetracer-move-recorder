@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::converter;
 use crate::move_debug_info::{self, DebugInfo, ReplayModuleRejection};
 use crate::move_types::TraceEvent;
+use crate::project_files::{Project, shown};
 use crate::source_lookup::SourceLookup;
 
 /// Identity of the transaction a kept `--replay-dir` holds.  Written
@@ -125,6 +126,10 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
         }
     };
     let tx_dir = base.join(&config.digest);
+    let replay = Project::of_replay(&base)?;
+    if tx_dir.exists() {
+        check_replay_file(&replay, &tx_dir)?;
+    }
     let identity = ReplayIdentity {
         network: config.node.clone(),
         transaction: config.digest.clone(),
@@ -154,16 +159,18 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
     let converted = match &config.source_dir {
         Some(dir) => {
             let trace_file = tx_dir.join("trace.json.zst");
-            replay_from_existing_trace_bounded(
+            check_replay_file(&replay, &trace_file)?;
+            convert_with_sources(
                 &trace_file,
                 std::slice::from_ref(dir),
                 &config.out_dir,
                 config.max_trace_bytes,
                 config.recording_id.as_deref(),
-                Some(&tx_dir),
+                Some((&tx_dir, &replay)),
             )
         }
-        None => convert_sui_replay_dir_bounded(
+        None => convert_sui_replay_dir_in(
+            &replay,
             &tx_dir,
             &config.out_dir,
             config.max_trace_bytes,
@@ -175,6 +182,16 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
     warn_if_forked(&tx_dir);
     clear_run_marks(&tx_dir);
     Ok(())
+}
+
+/// Refuse a trace or a transaction's folder behind a link.
+pub(crate) fn check_replay_file(replay: &Project, path: &Path) -> Result<()> {
+    replay.check(path).map_err(|e| {
+        eyre!(
+            "{} is not used: {e}; --replay-dir can name the folder it is in",
+            shown(path)
+        )
+    })
 }
 
 /// `sui replay` exits 0 when its re-execution's effects differ from the
@@ -214,10 +231,9 @@ pub fn check_kept_identity(dir: &Path, asked: &ReplayIdentity) -> Result<()> {
         );
         return Ok(());
     }
-    let text =
-        fs::read_to_string(&path).wrap_err_with(|| format!("Failed to read {}", path.display()))?;
-    let kept: ReplayIdentity = serde_json::from_str(&text)
-        .wrap_err_with(|| format!("{} is not a replay identity", path.display()))?;
+    let kept: ReplayIdentity = Project::of_replay(dir)?
+        .read_json(&path)
+        .map_err(|e| eyre!("{} is not a replay identity: {e}", shown(&path)))?;
     if kept != *asked {
         bail!(
             "kept replay directory {} holds network={} transaction={} version={}, \
@@ -272,12 +288,10 @@ pub fn failed_mark_identity(dir: &Path) -> Result<Option<ReplayIdentity>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text =
-        fs::read_to_string(&path).wrap_err_with(|| format!("Failed to read {}", path.display()))?;
-    let identity: ReplayIdentity = serde_json::from_str(&text).wrap_err_with(|| {
-        format!(
-            "{} does not record the transaction of the failed run",
-            path.display()
+    let identity: ReplayIdentity = Project::of_replay(dir)?.read_json(&path).map_err(|e| {
+        eyre!(
+            "{} does not record the transaction of the failed run: {e}",
+            shown(&path)
         )
     })?;
     Ok(Some(identity))
@@ -354,13 +368,28 @@ pub fn convert_sui_replay_dir_bounded(
     max_trace_bytes: u64,
     recording_id: Option<&str>,
 ) -> Result<ReplayConversion> {
+    let replay = Project::of_replay(tx_dir)?;
+    convert_sui_replay_dir_in(&replay, tx_dir, out_dir, max_trace_bytes, recording_id)
+}
+
+/// The same for a transaction's folder in `replay`, the folder the user
+/// named.
+fn convert_sui_replay_dir_in(
+    replay: &Project,
+    tx_dir: &Path,
+    out_dir: &Path,
+    max_trace_bytes: u64,
+    recording_id: Option<&str>,
+) -> Result<ReplayConversion> {
+    let trace_file = tx_dir.join("trace.json.zst");
+    check_replay_file(replay, &trace_file)?;
     convert_replay_trace(
-        &tx_dir.join("trace.json.zst"),
+        &trace_file,
         out_dir,
         max_trace_bytes,
         recording_id,
         || {
-            DebugInfo::from_sui_replay_dir(tx_dir)
+            DebugInfo::from_sui_replay_dir_in(tx_dir, replay)
                 .wrap_err_with(|| format!("Failed to read replay directory: {}", tx_dir.display()))
         },
         converter::ConverterOptions::default(),
@@ -417,7 +446,8 @@ pub(crate) fn convert_replay_trace(
     // the RELATIVE `transaction.mvb`, which names no file and no host directory.
     let first_source = first_frame_source(&trace_data, &debug_info);
     let mut options = options;
-    options.primary_names_no_file = first_source.is_none();
+    // Its text, if it has one, came with the debug info.
+    options.primary_names_no_file = true;
     let source_path = first_source.unwrap_or_else(|| PathBuf::from(fallback_source));
 
     fs::create_dir_all(out_dir)
@@ -563,12 +593,35 @@ pub fn replay_from_existing_trace_bounded(
     recording_id: Option<&str>,
     replay_dir: Option<&Path>,
 ) -> Result<()> {
+    let replay = match replay_dir.filter(|dir| dir.is_dir()) {
+        Some(dir) => Some((dir, Project::of_replay(dir)?)),
+        None => None,
+    };
+    convert_with_sources(
+        trace_file,
+        search_dirs,
+        out_dir,
+        max_trace_bytes,
+        recording_id,
+        replay.as_ref().map(|(dir, project)| (*dir, project)),
+    )
+}
+
+/// `replay` is the transaction's folder, in the folder the user named.
+fn convert_with_sources(
+    trace_file: &Path,
+    search_dirs: &[PathBuf],
+    out_dir: &Path,
+    max_trace_bytes: u64,
+    recording_id: Option<&str>,
+    replay: Option<(&Path, &Project)>,
+) -> Result<()> {
     convert_replay_trace(
         trace_file,
         out_dir,
         max_trace_bytes,
         recording_id,
-        || bind_source_dir(search_dirs, replay_dir),
+        || bind_source_dir(search_dirs, replay),
         converter::ConverterOptions::default(),
         "transaction.mvb",
     )
@@ -592,9 +645,9 @@ pub fn replay_from_existing_trace_bounded(
 /// that name exists.
 fn bind_source_dir(
     search_dirs: &[PathBuf],
-    replay_dir: Option<&Path>,
+    replay: Option<(&Path, &Project)>,
 ) -> Result<(DebugInfo, Vec<ReplayModuleRejection>)> {
-    let Some(replay_dir) = replay_dir.filter(|dir| dir.is_dir()) else {
+    let Some((replay_dir, project)) = replay.filter(|(dir, _)| dir.is_dir()) else {
         // Without the replay's bytecode nothing can be proved to be the
         // code that ran, so no local source is used.
         eprintln!(
@@ -603,12 +656,13 @@ fn bind_source_dir(
         );
         return Ok((DebugInfo::empty(), Vec::new()));
     };
-    let (mut debug, rejected) = DebugInfo::from_sui_replay_dir(replay_dir).wrap_err_with(|| {
-        format!(
-            "Failed to read the replay disassembly in {}",
-            replay_dir.display()
-        )
-    })?;
+    let (mut debug, rejected) = DebugInfo::from_sui_replay_dir_in(replay_dir, project)
+        .wrap_err_with(|| {
+            format!(
+                "Failed to read the replay disassembly in {}",
+                replay_dir.display()
+            )
+        })?;
     let sources = move_debug_info::source_modules_from_dirs(search_dirs);
     let replayed: Vec<(String, String)> = debug
         .package_modules()
@@ -628,15 +682,17 @@ fn bind_source_dir(
             .join(format!("0x{package}"))
             .join("bytecode")
             .join(format!("{name}.mvb"));
-        let Some(replay_shape) = fs::read_to_string(&mvb)
+        let module = format!("0x{package}::{}", shown(Path::new(&name)));
+        let Some(replay_shape) = project
+            .read(&mvb)
             .ok()
             .and_then(|text| move_debug_info::BytecodeShape::of_disassembly(&text))
         else {
             eprintln!(
-                "[codetracer-move-recorder] warning: 0x{package}::{name}: {} is missing or \
+                "[codetracer-move-recorder] warning: {module}: {} is missing or \
                  unreadable, so no local source can be checked against it; recording its \
                  disassembly",
-                mvb.display()
+                shown(&mvb)
             );
             continue;
         };
@@ -644,7 +700,7 @@ fn bind_source_dir(
         for source in &same_name {
             let Some(mv) = &source.bytecode else {
                 eprintln!(
-                    "[codetracer-move-recorder] warning: 0x{package}::{name}: {} has no \
+                    "[codetracer-move-recorder] warning: {module}: {} has no \
                      compiled module beside it to compare with the bytecode that ran; not used",
                     source.describe()
                 );
@@ -652,7 +708,7 @@ fn bind_source_dir(
             };
             if source.unplaced_positions > 0 {
                 eprintln!(
-                    "[codetracer-move-recorder] warning: 0x{package}::{name}: {} positions {} \
+                    "[codetracer-move-recorder] warning: {module}: {} positions {} \
                      instructions in files its build no longer holds; not used",
                     source.describe(),
                     source.unplaced_positions
@@ -661,7 +717,7 @@ fn bind_source_dir(
             }
             if !source.source_is_the_built_text {
                 eprintln!(
-                    "[codetracer-move-recorder] warning: 0x{package}::{name}: {} is not the text \
+                    "[codetracer-move-recorder] warning: {module}: {} is not the text \
                      it was built from (its SHA-256 differs from the build's); rebuild the \
                      package to use it; not used",
                     source.describe()
@@ -674,14 +730,14 @@ fn bind_source_dir(
                 .clone();
             match shape {
                 None => eprintln!(
-                    "[codetracer-move-recorder] warning: 0x{package}::{name}: `sui move \
+                    "[codetracer-move-recorder] warning: {module}: `sui move \
                      disassemble {}` failed; {} not used",
-                    mv.display(),
+                    shown(mv),
                     source.describe()
                 ),
                 Some(shape) if shape == replay_shape => fits.push(*source),
                 Some(_) => eprintln!(
-                    "[codetracer-move-recorder] warning: 0x{package}::{name}: {} is not the \
+                    "[codetracer-move-recorder] warning: {module}: {} is not the \
                      bytecode that ran (function table or instructions differ); recording its \
                      disassembly",
                     source.describe()
@@ -692,12 +748,12 @@ fn bind_source_dir(
             [] => {}
             [only] => {
                 debug.insert_package_module(&package, &name, only.info.clone());
-                matched.push(format!("0x{package}::{name}"));
+                matched.push(module);
             }
             several => {
                 let names: Vec<String> = several.iter().map(|s| s.describe()).collect();
                 eprintln!(
-                    "[codetracer-move-recorder] warning: 0x{package}::{name}: the source is not \
+                    "[codetracer-move-recorder] warning: {module}: the source is not \
                      certain, {} local modules equal the bytecode that ran: {}; recording its \
                      disassembly",
                     several.len(),
