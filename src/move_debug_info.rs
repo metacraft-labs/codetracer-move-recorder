@@ -52,6 +52,7 @@ use walkdir::WalkDir;
 
 use serde::Deserialize;
 
+use crate::move_types::is_module_name;
 use crate::project_files::{self, NotTaken, Project, shown};
 
 /// Per-function debug info extracted from `<Module>.json`.
@@ -1035,8 +1036,9 @@ fn read_module_debug_json(path: &Path) -> Option<(PathBuf, Project, RawDebugInfo
 /// Parse a single `<Module>.json` debug-info file.  Returns the module's
 /// address and short name, its [`ModuleDebugInfo`], and how many
 /// instruction positions name a file whose text was not found (see
-/// [`SourceModule::unplaced_positions`]).  `None` if the file is malformed
-/// or missing required fields.  `named` is the source the user named.
+/// [`SourceModule::unplaced_positions`]).  `None` if the file is malformed,
+/// names its module by no Move name, or is missing required fields.  `named`
+/// is the source the user named.
 fn parse_module_debug_json_with_address(
     path: &Path,
     named: Option<&Path>,
@@ -1047,7 +1049,12 @@ fn parse_module_debug_json_with_address(
     }
 
     let module_address = raw.module_name.first().cloned().unwrap_or_default();
-    let module_short_name = raw.module_name.get(1).cloned()?;
+    // It becomes a file's name below.
+    let module_short_name = raw
+        .module_name
+        .get(1)
+        .filter(|n| is_module_name(n))?
+        .clone();
     let from_file_path = absolute(raw.from_file_path.clone().unwrap_or_default());
 
     // `from_file_path` records the *absolute* source path as it was on the

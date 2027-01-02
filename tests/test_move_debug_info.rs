@@ -667,4 +667,25 @@ mod inlined_code {
         // CONTROL: the own-file position is still there.
         assert_eq!(f.pc_to_line(0), Some(3));
     }
+
+    #[test]
+    fn a_build_names_its_module_by_a_move_name() {
+        let dir = tempfile::tempdir().unwrap();
+        package(dir.path(), true);
+        let json = dir.path().join("build/p/debug_info/m.json");
+        let text = fs::read_to_string(&json).unwrap();
+        fs::create_dir(dir.path().join("build/p/bytecode_modules")).unwrap();
+        fs::write(dir.path().join("build/p/bytecode_modules/m.mv"), "own").unwrap();
+        fs::write(dir.path().join("elsewhere.mv"), "another").unwrap();
+        let found = |name: &str| {
+            fs::write(&json, text.replace("\"m\"", &format!("\"{name}\""))).unwrap();
+            source_modules_from_dirs(&[dir.path().to_path_buf()])
+        };
+        for name in ["../../../elsewhere", "a/m", "a:m", ""] {
+            assert!(found(name).is_empty(), "{name}");
+        }
+        // CONTROL: the build as it was made.
+        let bytecode = found("m")[0].bytecode.clone().unwrap();
+        assert!(bytecode.ends_with("build/p/bytecode_modules/m.mv"));
+    }
 }

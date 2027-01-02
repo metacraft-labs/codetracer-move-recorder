@@ -200,6 +200,73 @@ fn every_entered_module_disassembly_loads() {
     }
 }
 
+/// A trace of two lines that opens one frame.
+fn trace_with_module(address: &str, name: &str) -> Vec<u8> {
+    let module = serde_json::json!({ "address": address, "name": name });
+    let frame = serde_json::json!({ "frame": { "module": module } });
+    format!("{{}}\n{{\"OpenFrame\":{frame}}}\n").into_bytes()
+}
+
+#[test]
+fn control_every_name_the_vm_gives_a_module_or_a_script_is_taken() {
+    for name in ["coin", "C9_", "_x", "a$b", "$x", "<SELF>", "<SELF>_12"] {
+        for address in ["1", "0x1", "0xAb", &"f".repeat(64)] {
+            let modules =
+                aptos_replay::executed_modules(&trace_with_module(address, name)).unwrap();
+            let (found, taken) = modules.into_iter().next().unwrap();
+            assert_eq!((found.len(), taken.as_str()), (64, name));
+        }
+    }
+}
+
+#[test]
+fn a_name_or_an_address_that_is_none_is_refused() {
+    let refusal = |address: &str, name: &str| {
+        let error = aptos_replay::executed_modules(&trace_with_module(address, name))
+            .expect_err(&format!("{address:?} {name:?} is taken"));
+        format!("{error:#}")
+    };
+    for name in [
+        "",
+        "_",
+        "$",
+        "9a",
+        "..",
+        "../a",
+        "a/b",
+        "/a",
+        "a:b",
+        "a\\b",
+        "a.b",
+        "a b",
+        "a?b",
+        "\u{e9}",
+        "<SELF>_",
+        "<SELF>_1x",
+        "<SELF>1",
+        "<SELF>/a",
+        "<self>",
+    ] {
+        let error = refusal("0x1", name);
+        assert!(error.ends_with("is no Move module name"), "{error}");
+        assert!(error.starts_with("trace line 2: "), "{error}");
+    }
+    assert!(refusal("0x1", "a\nb").contains("a\\nb is no"));
+    for address in [
+        "",
+        "0x",
+        "0x../1",
+        "..",
+        "1/2",
+        "0x1g",
+        "0x0x1",
+        &"0".repeat(65),
+    ] {
+        let error = refusal(address, "coin");
+        assert!(error.ends_with("is no Move address"), "{error}");
+    }
+}
+
 #[test]
 fn each_instruction_steps_on_its_disassembly_line() {
     let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -852,6 +919,34 @@ fn a_kept_folder_recorded_again_keeps_its_texts() {
     assert_eq!(first[&source_rel("inlined")], INLINED_MOVE);
     assert!(first.contains_key(&masm_path("timestamp")));
     assert_eq!(carried(dir.path()), first);
+}
+
+/// A call that runs no instruction has no step, but its module's listing is
+/// listed, and the recording carries its text.
+#[test]
+fn a_listing_without_a_step_is_carried() {
+    let _nim = NIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = fixture_with_source_map(|_, _| {});
+    let trace = String::from_utf8(trace()).unwrap();
+    let mut lines: Vec<&str> = trace.lines().collect();
+    let call = format!(
+        r#"{{"OpenFrame":{{"frame":{{"frame_id":999999,"function_name":"idle","module":{{"address":"{0}","name":"no_steps"}},"version_id":"{0}","binary_member_index":0,"type_instantiation":[],"return_types":[],"parameters":[],"locals_types":[],"is_native":false}},"gas_left":1}}}}"#,
+        &FRAMEWORK[2..]
+    );
+    let close = r#"{"CloseFrame":{"frame_id":999999,"return_":[],"gas_left":1}}"#;
+    let first = lines.iter().position(|l| l.contains("\"Instruction\""));
+    let after = first.unwrap() + 1;
+    lines.splice(after..after, [call.as_str(), close]);
+    let encoded = zstd::encode_all(lines.join("\n").as_bytes(), 1).unwrap();
+    fs::write(dir.path().join("trace.json.zst"), encoded).unwrap();
+
+    let (bundle, _) = convert_dir(dir.path());
+    let is_it = |path: &Path| path.ends_with("no_steps.listing");
+    assert!(!bundle.steps.iter().any(|(path, _)| is_it(path)));
+    let texts = carried(dir.path());
+    let listing = texts.iter().find(|(path, _)| is_it(path));
+    let (_, text) = listing.expect("the listing's text");
+    assert!(text.contains("idle"), "{text}");
 }
 
 /// A source or a disassembly is an ordinary file in the replay's folder.

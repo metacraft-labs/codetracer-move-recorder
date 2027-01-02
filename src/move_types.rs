@@ -96,6 +96,27 @@ pub struct ModuleId {
     pub name: String,
 }
 
+/// Whether the Aptos VM takes `name` for a module or a script: an
+/// identifier, which can hold a `$`, or `<SELF>`, its name for a script,
+/// alone or with a number (`is_valid` in move-core-types' `identifier.rs`).
+/// Sui's identifiers are among these.
+pub(crate) fn is_module_name(name: &str) -> bool {
+    if let Some(number) = name.strip_prefix("<SELF>") {
+        let digits = number.strip_prefix('_').unwrap_or(number);
+        return number.is_empty()
+            || (number != digits
+                && !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let can_stand = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
+    name.bytes().all(can_stand)
+        && match name.as_bytes() {
+            [first, ..] if first.is_ascii_alphabetic() => true,
+            [b'_' | b'$', _, ..] => true,
+            _ => false,
+        }
+}
+
 /// A local variable's type annotation in a frame.
 #[derive(Deserialize, Debug)]
 pub struct LocalType {

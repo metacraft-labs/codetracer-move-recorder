@@ -136,19 +136,19 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
         version: config.digest.clone(),
     };
     let have_trace = tx_dir.join("trace.json.zst").is_file() || tx_dir.join("trace.json").is_file();
-    if kept_run_is_complete(&tx_dir) && have_trace {
+    let is_kept = kept_run_is_complete(&tx_dir) && have_trace;
+    if is_kept {
         check_kept_identity(&tx_dir, &identity)?;
     } else {
-        fs::create_dir_all(&tx_dir)
-            .wrap_err_with(|| format!("Failed to create {}", tx_dir.display()))?;
-        write_in_progress(&tx_dir, &identity)?;
+        write_in_progress(&replay, &tx_dir, &identity)?;
+        check_links_before_replay(&replay, &tx_dir)?;
         if let Err(err) = run_sui_replay(&config.node, &config.digest, &base) {
             if have_trace_in(&tx_dir) {
-                write_failed_mark(&tx_dir, &identity)?;
+                write_failed_mark(&replay, &tx_dir, &identity)?;
             }
             return Err(err);
         }
-        write_kept_identity(&tx_dir, &identity)?;
+        write_kept_identity(&replay, &tx_dir, &identity)?;
     }
 
     // Step 2: With explicit Move sources, convert against them (the
@@ -180,7 +180,9 @@ pub fn replay_transaction(config: &ReplayConfig) -> Result<()> {
     };
     converted?;
     warn_if_forked(&tx_dir);
-    clear_run_marks(&tx_dir);
+    if !is_kept {
+        clear_run_marks(&replay, &tx_dir, &identity);
+    }
     Ok(())
 }
 
@@ -192,6 +194,22 @@ pub(crate) fn check_replay_file(replay: &Project, path: &Path) -> Result<()> {
             shown(path)
         )
     })
+}
+
+/// `sui replay` writes over what an earlier run left and can follow a link
+/// in its place, so there is none when it starts.  A link in the place of a
+/// file the recorder writes itself afterwards ([`write_kept_file`]) is
+/// replaced then; the in-progress mark has been written already.
+fn check_links_before_replay(replay: &Project, tx_dir: &Path) -> Result<()> {
+    let own = [REPLAY_IDENTITY_FILE, FAILED_TRACE_MARK];
+    for entry in walkdir::WalkDir::new(tx_dir) {
+        let entry = entry.wrap_err_with(|| format!("Failed to read {}", tx_dir.display()))?;
+        let is_own = entry.depth() == 1 && own.iter().any(|name| entry.file_name() == *name);
+        if entry.path_is_symlink() && !is_own {
+            check_replay_file(replay, entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// `sui replay` exits 0 when its re-execution's effects differ from the
@@ -259,26 +277,40 @@ pub fn kept_run_is_complete(dir: &Path) -> bool {
     !dir.join(IN_PROGRESS_MARK).is_file() && !dir.join(FAILED_TRACE_MARK).is_file()
 }
 
-/// Write the in-progress mark, holding the identity of this run.
-pub fn write_in_progress(dir: &Path, identity: &ReplayIdentity) -> Result<()> {
-    fs::create_dir_all(dir).wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
-    let path = dir.join(IN_PROGRESS_MARK);
+/// Write the in-progress mark, holding the identity of this run.  `dir` is
+/// the transaction's folder in `replay`; it is made if it is missing.
+pub fn write_in_progress(replay: &Project, dir: &Path, identity: &ReplayIdentity) -> Result<()> {
+    write_identity(replay, &dir.join(IN_PROGRESS_MARK), identity)
+}
+
+fn write_identity(replay: &Project, path: &Path, identity: &ReplayIdentity) -> Result<()> {
     let text =
         serde_json::to_string_pretty(identity).wrap_err("Failed to encode replay identity")?;
-    fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
+    write_kept_file(replay, path, text.as_bytes())
+}
+
+/// Write a file of the replay's folder ([`Project::write`]).
+pub(crate) fn write_kept_file(replay: &Project, path: &Path, bytes: &[u8]) -> Result<()> {
+    replay
+        .write(path, bytes)
+        .map_err(|e| eyre!("Failed to write {}: {e}", shown(path)))
 }
 
 /// Record that this run failed after the chain tool wrote a trace.
-pub fn write_failed_mark(dir: &Path, identity: &ReplayIdentity) -> Result<()> {
-    let path = dir.join(FAILED_TRACE_MARK);
-    let text =
-        serde_json::to_string_pretty(identity).wrap_err("Failed to encode replay identity")?;
-    fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
+pub fn write_failed_mark(replay: &Project, dir: &Path, identity: &ReplayIdentity) -> Result<()> {
+    write_identity(replay, &dir.join(FAILED_TRACE_MARK), identity)
 }
 
-/// Remove the in-progress and failed marks after a successful run.
-pub fn clear_run_marks(dir: &Path) {
-    let _ = fs::remove_file(dir.join(IN_PROGRESS_MARK));
+/// Remove the in-progress and failed marks after a successful run of
+/// `own`.  When the in-progress mark is another transaction's by now, its
+/// run is writing in the folder, and the marks stay.
+pub fn clear_run_marks(replay: &Project, dir: &Path, own: &ReplayIdentity) {
+    let mark = dir.join(IN_PROGRESS_MARK);
+    let running = replay.read_json::<ReplayIdentity>(&mark);
+    if !running.is_ok_and(|running| running == *own) {
+        return;
+    }
+    let _ = fs::remove_file(mark);
     let _ = fs::remove_file(dir.join(FAILED_TRACE_MARK));
 }
 
@@ -298,12 +330,8 @@ pub fn failed_mark_identity(dir: &Path) -> Result<Option<ReplayIdentity>> {
 }
 
 /// Write [`ReplayIdentity`] beside the artifacts in `dir`.
-pub fn write_kept_identity(dir: &Path, identity: &ReplayIdentity) -> Result<()> {
-    fs::create_dir_all(dir).wrap_err_with(|| format!("Failed to create {}", dir.display()))?;
-    let path = dir.join(REPLAY_IDENTITY_FILE);
-    let text =
-        serde_json::to_string_pretty(identity).wrap_err("Failed to encode replay identity")?;
-    fs::write(&path, text).wrap_err_with(|| format!("Failed to write {}", path.display()))
+pub fn write_kept_identity(replay: &Project, dir: &Path, identity: &ReplayIdentity) -> Result<()> {
+    write_identity(replay, &dir.join(REPLAY_IDENTITY_FILE), identity)
 }
 
 /// What converting a `sui replay` directory loaded and refused.

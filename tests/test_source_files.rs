@@ -442,6 +442,58 @@ fn a_named_source_is_used_if_it_is_a_move_file() {
     recording.assert_lists_what_it_carries();
 }
 
+/// A call of a function in another module that runs no instruction has no
+/// step. The listing of that module is listed, so its text is there too.
+#[test]
+fn a_listing_without_a_step_has_its_text() {
+    let frame = TRACE.lines().nth(1).unwrap();
+    let inner = frame.replace(r#""frame_id":1"#, r#""frame_id":2"#).replace(
+        r#"{"address":"0x0","name":"m"}"#,
+        r#"{"address":"0x2","name":"x"}"#,
+    );
+    let close = r#"{"CloseFrame":{"frame_id":2,"return_":[],"gas_left":1}}"#;
+    let ret = TRACE.lines().nth(3).unwrap();
+    let with_call = |trace: &str| trace.replace(ret, &format!("{inner}\n{close}\n{ret}"));
+    let assert_has_it = |recording: &Recording, name: &str| {
+        let listing = Path::new(name);
+        assert!(recording.listed.iter().any(|path| path == listing));
+        assert!(!recording.stepped.iter().any(|path| path == listing));
+        let text = recording.carried.get(listing).expect("the listing's text");
+        assert!(text.contains("::x: the instructions"), "{text}");
+        assert!(text.contains("fun f"), "{text}");
+        let mut listings = recording
+            .listed
+            .iter()
+            .filter(|p| p.starts_with("listings"));
+        assert!(listings.all(|path| recording.carried.contains_key(path)));
+    };
+
+    let folders = Folders::new();
+    write(
+        &folders.pkg().join("traces/pkg__m__f.json"),
+        &with_call(TRACE),
+    );
+    assert_has_it(&folders.record(), "listings/0x2/x.listing");
+
+    let trace = folders.root.join("traces/ready.json");
+    write(&trace, &with_call(TRACE));
+    let recording = folders.run("record", &[&trace]);
+    assert_has_it(&recording, "listings/0x2/x.listing");
+
+    let (folders, replay, _) = a_kept_replay();
+    let file = replay.join("Abc/trace.json.zst");
+    let kept = zstd::decode_all(fs::File::open(&file).unwrap()).unwrap();
+    let inner = inner.replace(
+        r#""binary_member_index""#,
+        r#""version_id":"0x3","binary_member_index""#,
+    );
+    let called = format!("{inner}\n{close}\n{ret}");
+    let kept = String::from_utf8(kept).unwrap().replace(ret, &called);
+    fs::write(&file, zstd::encode_all(kept.as_bytes(), 0).unwrap()).unwrap();
+    let recording = folders.run("replay", &replay_args(&replay));
+    assert_has_it(&recording, "listings/0x3/x.listing");
+}
+
 /// Without a call there is no listing either. The recording has a name then
 /// that stands for no file, here or anywhere.
 #[test]

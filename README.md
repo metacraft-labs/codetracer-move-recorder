@@ -52,8 +52,17 @@ codetracer-move-recorder replay --digest <DIGEST> --out-dir <dir>
 they belong to; a later run for the same digest converts them without
 replaying again and refuses them for another network. A run that was
 interrupted or failed leaves a mark there, and the next run replays again.
+The recorder writes each of its files there under a new name and then renames
+it, so an interrupted run leaves no half-written one, at most a `.partial-…`
+file. Where the recorder writes one of its files, a link in its place is
+replaced and not followed, and a file there keeps its access rights (on
+Unix). In a complete folder nothing is written for a file that is there, and
+a link to one stays and is refused. A link where `sui replay` is to write
+ends the run, as does one in place of a folder the recorder is to write in;
+a new Aptos replay first removes linked module folders and makes its own.
 
-A recording carries the text of every file its steps stand on in
+A recording carries the text of every file its steps stand on, and of every
+listing (see below), in
 `<out-dir>/files/`, under the name CodeTracer looks it up by (an absolute
 path with its root dropped, a disassembly by its name in the replay folder),
 so the folder opens on another computer.

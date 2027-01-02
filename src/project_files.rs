@@ -4,10 +4,14 @@
 //! another computer, of a folder the package was copied from, or a link. A
 //! text is taken only from a Move source file in the package's own project.
 
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use crate::kept_files;
 
 /// The ending of a Move source file.
 const SOURCE: &[&str] = &["move"];
@@ -177,6 +181,15 @@ impl Project {
         })
     }
 
+    /// Write a file of a replay into its folder, whole or not at all. No
+    /// link is followed: one in the file's place is replaced, and one in
+    /// place of a folder is an error.
+    pub fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let below = path.strip_prefix(&self.given);
+        let below = below.map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        kept_files::write(&self.folder, below, bytes)
+    }
+
     /// Refuse a trace or a folder that a link leads out of the project for.
     pub fn check(&self, path: &Path) -> Result<(), NotTaken> {
         self.check_links(path)?;
@@ -331,7 +344,7 @@ fn read_checked(
     }
     // What was judged is what is read: the file that is at this path, with
     // no link on the way.
-    let opened = match open_without_links(&file) {
+    let opened = match open_to_read(&file) {
         Ok(opened) => opened,
         Err(_) if fs::canonicalize(path).ok().as_ref() != Some(&file) => {
             return refused("it was replaced while it was read".to_string());
@@ -352,20 +365,24 @@ fn read_checked(
     Ok(bytes)
 }
 
-/// Open `file`, an absolute path, folder by folder. A link in any part of
-/// it is an error. A pipe is opened without waiting for its other end.
+/// A pipe is opened without waiting for its other end.
 #[cfg(unix)]
-fn open_without_links(file: &Path) -> std::io::Result<File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
+fn open_to_read(file: &Path) -> std::io::Result<File> {
+    open_without_links(file, libc::O_RDONLY | libc::O_NONBLOCK)
+}
 
-    // A folder on the way can be one that is not readable itself.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const FOLDER: i32 = libc::O_PATH | libc::O_DIRECTORY;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    const FOLDER: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
-    const FILE: i32 = libc::O_RDONLY | libc::O_NONBLOCK;
+/// The flags of a folder that is opened for what is in it. It can be one
+/// that is not readable itself.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const FOLDER: i32 = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub(crate) const FOLDER: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
+
+/// Open `file`, an absolute path, folder by folder. A link in any part of
+/// it is an error.
+#[cfg(unix)]
+pub(crate) fn open_without_links(file: &Path, flags: i32) -> std::io::Result<File> {
+    use std::path::Component;
 
     let mut opened = File::open("/")?;
     let mut parts = file.components().skip(1).peekable();
@@ -373,23 +390,38 @@ fn open_without_links(file: &Path) -> std::io::Result<File> {
         let Component::Normal(name) = part else {
             return Err(std::io::ErrorKind::InvalidInput.into());
         };
-        let name = std::ffi::CString::new(name.as_bytes())?;
-        let kind = if parts.peek().is_some() { FOLDER } else { FILE };
-        let flags = kind | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: the folder is open and the name ends with a NUL.
-        let next = unsafe { libc::openat(opened.as_raw_fd(), name.as_ptr(), flags) };
-        if next < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `openat` made it, and nothing else has it.
-        opened = unsafe { File::from_raw_fd(next) };
+        let is_last = parts.peek().is_none();
+        opened = open_at(&opened, name, if is_last { flags } else { FOLDER }, 0)?;
     }
     Ok(opened)
 }
 
+/// Open `name` in `folder`, or make it with the rights `mode`. A link is an
+/// error.
+#[cfg(unix)]
+pub(crate) fn open_at(
+    folder: &File,
+    name: &OsStr,
+    flags: i32,
+    mode: libc::c_uint,
+) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: the folder is open and the name ends with a NUL.
+    let opened = unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags, mode) };
+    if opened < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `openat` made it, and nothing else has it.
+    Ok(unsafe { File::from_raw_fd(opened) })
+}
+
 /// Here the path is resolved again once the file is open.
 #[cfg(not(unix))]
-fn open_without_links(file: &Path) -> std::io::Result<File> {
+fn open_to_read(file: &Path) -> std::io::Result<File> {
     let opened = File::open(file)?;
     if fs::canonicalize(file)? != file {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -638,13 +670,13 @@ mod tests {
         let (_dir, root) = folders();
         let file = root.join("repo/beside/b.move");
         let mut text = String::new();
-        let mut opened = open_without_links(&file).unwrap();
+        let mut opened = open_to_read(&file).unwrap();
         opened.read_to_string(&mut text).unwrap();
         assert_eq!(text, "repo/beside/b.move");
         symlink(root.join("repo/beside"), root.join("repo/folder")).unwrap();
         symlink(&file, root.join("repo/beside/l.move")).unwrap();
-        assert!(open_without_links(&root.join("repo/folder/b.move")).is_err());
-        assert!(open_without_links(&root.join("repo/beside/l.move")).is_err());
+        assert!(open_to_read(&root.join("repo/folder/b.move")).is_err());
+        assert!(open_to_read(&root.join("repo/beside/l.move")).is_err());
     }
 
     /// Debug info comes from where the tools write it, at home too.

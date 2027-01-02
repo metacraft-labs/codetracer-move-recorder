@@ -1161,14 +1161,15 @@ fn convert_events(
             if n == 1 { "" } else { "s" }
         );
     }
-    // The listings travel in files/ like every other text.
+    // A recording is passed on: it carries the files its steps stand on,
+    // not every module the run loaded.
+    carried.retain(|c| stepped_paths.contains(&c.path));
+    // The listings travel in files/ with them, all of them: only the
+    // recording has their texts.
     carried.extend(listings.files.into_iter().map(|listing| CarriedText {
         path: listing.path,
         text: listing.text,
     }));
-    carried.retain(|c| stepped_paths.contains(&c.path));
-    // A recording is passed on: it carries the files its steps stand on,
-    // not every module the run loaded.
     Ok(carried)
 }
 

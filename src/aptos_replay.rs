@@ -53,7 +53,8 @@ use serde::Deserialize;
 use crate::aptos_adapter::{self, AptosRestConfig};
 use crate::converter::{ConverterOptions, MoveChain};
 use crate::move_debug_info::{DebugInfo, normalize_address};
-use crate::project_files::Project;
+use crate::move_types::{ModuleId, is_module_name};
+use crate::project_files::{Project, shown};
 use crate::replay::{self, DEFAULT_MAX_TRACE_BYTES, ReplayConversion};
 
 /// Configuration for replaying an Aptos transaction.
@@ -143,6 +144,7 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
         }
     };
 
+    let folder = Project::of_replay(&dir)?;
     let trace_file = dir.join("trace.json");
     let identity = replay::ReplayIdentity {
         network: config.network.clone(),
@@ -198,24 +200,25 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
         if replay::kept_run_is_complete(&dir) && has_identity {
             replay::check_kept_identity(&dir, &identity)?;
         }
-        // Start from an empty folder, so that nothing a previous run left
-        // (its trace, its modules, its identity or marks) can be taken
-        // for this run's.
+        // The mark first: until this run has ended, nothing in the folder is
+        // taken for a finished run's.  Then a previous run's trace, modules
+        // and failed mark go.  Its identity counts for nothing beside the
+        // mark and is replaced at the end, which keeps the file's rights.
+        replay::write_in_progress(&folder, &dir, &identity)?;
         clear_run_artifacts(&dir)?;
-        replay::write_in_progress(&dir, &identity)?;
         if let Err(err) = run_aptos_replay(config, &trace_file, &dir) {
             if trace_file.is_file() {
-                replay::write_failed_mark(&dir, &identity)?;
+                replay::write_failed_mark(&folder, &dir, &identity)?;
             }
             return Err(err);
         }
         if config.replay_dir.is_some() {
-            replay::write_kept_identity(&dir, &identity)?;
+            replay::write_kept_identity(&folder, &dir, &identity)?;
         }
         false
     };
 
-    replay::check_replay_file(&Project::of_replay(&dir)?, &trace_file)?;
+    replay::check_replay_file(&folder, &trace_file)?;
     let modules = executed_modules(&replay::read_trace_file(&trace_file)?)?;
     let rest = rest_base_url(&config.network);
     // The state the transaction ran on is the ledger state after the
@@ -226,7 +229,6 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
         let bytecode_dir = dir.join(format!("0x{address}")).join("bytecode");
         let mv = bytecode_dir.join(format!("{module}.mv"));
         if !reuse_modules || !mv.is_file() {
-            fs::create_dir_all(&bytecode_dir)?;
             let bytes = fetch_module_bytecode(
                 &rest,
                 address,
@@ -234,10 +236,13 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
                 state_version,
                 config.node_api_key.as_deref(),
             )?;
-            fs::write(&mv, bytes).wrap_err_with(|| format!("Failed to write {}", mv.display()))?;
+            replay::write_kept_file(&folder, &mv, &bytes)?;
         }
-        if !reuse_modules || !bytecode_dir.join(format!("{module}.mv.masm")).is_file() {
-            disassemble(&config.aptos_cli, &mv, &bytecode_dir)?;
+        let masm = bytecode_dir.join(format!("{module}.mv.masm"));
+        if !reuse_modules || !masm.is_file() {
+            replay::check_replay_file(&folder, &mv)?;
+            let text = disassemble(&config.aptos_cli, &mv)?;
+            replay::write_kept_file(&folder, &masm, &text)?;
         }
     }
 
@@ -249,8 +254,8 @@ pub fn aptos_replay_transaction(config: &AptosReplayConfig) -> Result<ReplayConv
     )?;
     // The failed mark stays after a divergent conversion: the trace is
     // still a failed run's, and a plain run must replay again.
-    if !divergent {
-        replay::clear_run_marks(&dir);
+    if !reuse_modules {
+        replay::clear_run_marks(&folder, &dir, &identity);
     }
     Ok(conversion)
 }
@@ -271,25 +276,21 @@ fn is_module_dir_name(name: &str) -> bool {
         .is_some_and(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// Remove what a replay writes into its folder: the trace, the module
-/// folders, the identity and the marks.  Nothing else is touched.
+/// Remove what an earlier replay wrote into its folder: the trace, the
+/// module folders and the failed mark.  Nothing else is touched.
 fn clear_run_artifacts(dir: &Path) -> Result<()> {
-    for name in [
-        "trace.json",
-        "trace.json.zst",
-        replay::REPLAY_IDENTITY_FILE,
-        replay::FAILED_TRACE_MARK,
-        replay::IN_PROGRESS_MARK,
-    ] {
+    for name in ["trace.json", "trace.json.zst", replay::FAILED_TRACE_MARK] {
         let path = dir.join(name);
-        if path.is_file() {
+        // A link is removed, wherever it leads.
+        if path.is_file() || path.is_symlink() {
             fs::remove_file(&path)
                 .wrap_err_with(|| format!("Failed to remove {}", path.display()))?;
         }
     }
     for entry in fs::read_dir(dir).wrap_err_with(|| format!("Failed to read {}", dir.display()))? {
         let entry = entry?;
-        if is_module_dir_name(&entry.file_name().to_string_lossy()) && entry.path().is_dir() {
+        let (name, path) = (entry.file_name(), entry.path());
+        if is_module_dir_name(&name.to_string_lossy()) && (path.is_dir() || path.is_symlink()) {
             fs::remove_dir_all(entry.path())
                 .wrap_err_with(|| format!("Failed to remove {}", entry.path().display()))?;
         }
@@ -335,7 +336,8 @@ pub fn convert_aptos_replay_dir_bounded(
 }
 
 /// The `(address, module)` pairs — address as 64 hex digits — of every
-/// module a trace opened a frame in, in sorted order.
+/// module a trace opened a frame in, in sorted order.  Both become part of a
+/// path and of a request, so a trace with anything else there is refused.
 pub fn executed_modules(trace_data: &[u8]) -> Result<BTreeSet<(String, String)>> {
     #[derive(Deserialize)]
     struct Line {
@@ -348,7 +350,7 @@ pub fn executed_modules(trace_data: &[u8]) -> Result<BTreeSet<(String, String)>>
     }
     #[derive(Deserialize)]
     struct FrameModule {
-        module: crate::move_types::ModuleId,
+        module: ModuleId,
     }
 
     let text = std::str::from_utf8(trace_data).wrap_err("trace is not UTF-8")?;
@@ -360,6 +362,8 @@ pub fn executed_modules(trace_data: &[u8]) -> Result<BTreeSet<(String, String)>>
         let parsed: Line = serde_json::from_str(line)
             .wrap_err_with(|| format!("trace line {}: malformed OpenFrame", i + 1))?;
         if let Some(open) = parsed.open_frame {
+            check_module_id(&open.frame.module)
+                .wrap_err_with(|| format!("trace line {}", i + 1))?;
             modules.insert((
                 normalize_address(&open.frame.module.address),
                 open.frame.module.name,
@@ -367,6 +371,18 @@ pub fn executed_modules(trace_data: &[u8]) -> Result<BTreeSet<(String, String)>>
         }
     }
     Ok(modules)
+}
+
+fn check_module_id(module: &ModuleId) -> Result<()> {
+    if !is_module_name(&module.name) {
+        bail!("{} is no Move module name", shown(Path::new(&module.name)));
+    }
+    let address = &module.address;
+    let hex = address.strip_prefix("0x").unwrap_or(address);
+    if !matches!(hex.len(), 1..=64) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{} is no Move address", shown(Path::new(address)));
+    }
+    Ok(())
 }
 
 /// Run `aptos move replay --trace`, writing the trace to `trace_file`.
@@ -490,9 +506,14 @@ fn decode_hex(text: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// Run `aptos move disassemble` on `mv`, writing `<module>.mv.masm` to
-/// `out_dir`.
-fn disassemble(aptos_cli: &Path, mv: &Path, out_dir: &Path) -> Result<()> {
+/// The `<module>.mv.masm` that `aptos move disassemble` writes for `mv`.  It
+/// is written in a folder of its own.
+fn disassemble(aptos_cli: &Path, mv: &Path) -> Result<Vec<u8>> {
+    let scratch = tempfile::Builder::new()
+        .prefix("aptos-disassemble-")
+        .tempdir()
+        .wrap_err("Failed to create a folder for the disassembly")?;
+    let out_dir = scratch.path();
     let output = Command::new(aptos_cli)
         .args(["move", "disassemble", "--assume-yes", "--bytecode-path"])
         .arg(mv)
@@ -520,7 +541,7 @@ fn disassemble(aptos_cli: &Path, mv: &Path, out_dir: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    Ok(())
+    fs::read(&masm).wrap_err_with(|| format!("Failed to read {}", masm.display()))
 }
 
 /// Fetch historical account resources from the Aptos REST API.

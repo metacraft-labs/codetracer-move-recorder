@@ -1,6 +1,7 @@
 pub mod aptos_adapter;
 pub mod aptos_replay;
 pub mod converter;
+mod kept_files;
 pub mod move_debug_info;
 pub mod move_types;
 pub mod positions;
